@@ -50,53 +50,73 @@ struct Scratch<T> {
     buffer: T,
     used: AtomicU64,
 }
-static SCRATCH: Mutex<Vec<Arc<Scratch<ID3D12Resource>>>> = Mutex::new(Vec::new());
+// A burst of high-detail textures used to allocate an unlimited number of
+// default-heap buffers on storage workers, then release them on the next
+// burst. Driver work there can block command recording for hundreds of ms.
+// Keep a small reusable pool. Overflow is detiled on the requesting CPU
+// worker, which already has the complete source data.
+const SCRATCH_ARENAS: usize = 2;
+
+struct ScratchPool<T> {
+    arenas: Vec<Arc<Scratch<T>>>,
+    creating: bool,
+}
+
+impl<T> ScratchPool<T> {
+    const fn new() -> Self {
+        Self {
+            arenas: Vec::new(),
+            creating: false,
+        }
+    }
+}
+
+static SCRATCH: Mutex<ScratchPool<ID3D12Resource>> = Mutex::new(ScratchPool::new());
 
 fn output_buffer(
     bytes: u64,
     make: impl FnOnce(u64) -> Option<ID3D12Resource>,
-) -> Option<(ID3D12Resource, u64, Option<Arc<Scratch<ID3D12Resource>>>)> {
+) -> Option<(ID3D12Resource, u64, Arc<Scratch<ID3D12Resource>>)> {
     output_buffer_in(&SCRATCH, bytes, make)
 }
 
 fn output_buffer_in<T: Clone>(
-    scratch: &Mutex<Vec<Arc<Scratch<T>>>>,
+    scratch: &Mutex<ScratchPool<T>>,
     bytes: u64,
     make: impl FnOnce(u64) -> Option<T>,
-) -> Option<(T, u64, Option<Arc<Scratch<T>>>)> {
+) -> Option<(T, u64, Arc<Scratch<T>>)> {
     let len = bytes.checked_next_multiple_of(512)?;
-    if len > SCRATCH_BYTES {
-        return Some((make(bytes)?, 0, None));
+    if len == 0 || len > SCRATCH_BYTES {
+        return None;
     }
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
-    // Pack in-flight work into the free part of an existing arena.
-    for arena in pool.iter().filter(|a| Arc::strong_count(a) > 1) {
-        let at = arena.used.load(Ordering::Relaxed);
+    for arena in &pool.arenas {
+        // The pool is the only owner once all submitted work has retired.
+        // Only this lock can hand out a new reservation on an idle arena.
+        let at = if Arc::strong_count(arena) == 1 {
+            0
+        } else {
+            arena.used.load(Ordering::Relaxed)
+        };
         if at + len <= SCRATCH_BYTES {
             arena.used.store(at + len, Ordering::Relaxed);
-            let result = (arena.buffer.clone(), at, Some(arena.clone()));
-            let mut kept_idle = false;
-            pool.retain(|a| Arc::strong_count(a) > 1 || !std::mem::replace(&mut kept_idle, true));
-            return Some(result);
+            return Some((arena.buffer.clone(), at, arena.clone()));
         }
     }
-    // An idle arena has no GPU users and can start again at byte zero.
-    if let Some(arena) = pool.iter().find(|a| Arc::strong_count(a) == 1) {
-        let chosen = arena.clone();
-        chosen.used.store(len, Ordering::Relaxed);
-        let result = (chosen.buffer.clone(), 0, Some(chosen.clone()));
-        pool.retain(|a| Arc::strong_count(a) > 1 || Arc::ptr_eq(a, &chosen));
-        return Some(result);
+    if pool.creating || pool.arenas.len() >= SCRATCH_ARENAS {
+        return None;
     }
+    pool.creating = true;
     drop(pool);
-    let buffer = make(SCRATCH_BYTES)?;
+    let buffer = make(SCRATCH_BYTES);
+    let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
+    pool.creating = false;
     let arena = Arc::new(Scratch {
-        buffer,
+        buffer: buffer?,
         used: AtomicU64::new(len),
     });
-    let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(arena.clone());
-    Some((arena.buffer.clone(), 0, Some(arena)))
+    pool.arenas.push(arena.clone());
+    Some((arena.buffer.clone(), 0, arena))
 }
 
 fn pass() -> Option<&'static Pass> {
@@ -153,7 +173,7 @@ pub(crate) struct Prepared {
     pub raw_at: u64,
     pub output: ID3D12Resource,
     output_at: u64,
-    _scratch: Option<Arc<Scratch<ID3D12Resource>>>,
+    _scratch: Arc<Scratch<ID3D12Resource>>,
     pub footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     params: [u32; 24],
 }
@@ -296,29 +316,34 @@ mod tests {
     use larp_formats::texture::Desc;
 
     #[test]
-    fn scratch_pool_prunes_completed_arenas() {
-        let pool = Mutex::new(Vec::new());
-        let make = |size| pool.try_lock().ok().map(|_| Arc::new(vec![0u8; size as usize]));
-        let reserve = |size| output_buffer_in(&pool, size, make).unwrap();
-        let mut holds = Vec::new();
-        for _ in 0..3 {
-            holds.push(reserve(SCRATCH_BYTES).2.unwrap());
-        }
-        assert_eq!(pool.lock().unwrap().len(), 3);
-        holds.truncate(1);
-        let (_, at, reused) = reserve(512);
-        assert_eq!(at, 0);
-        let reused = reused.unwrap();
-        assert_eq!(pool.lock().unwrap().len(), 2);
+    fn scratch_pool_bounds_bursts_and_reuses_only_retired_space() {
+        let pool = Mutex::new(ScratchPool::new());
+        let make = |size| pool.try_lock().ok().map(|_| size);
+        let reserve = |size| output_buffer_in(&pool, size, make);
+        let first = reserve(1).unwrap();
+        let rest = reserve(SCRATCH_BYTES - 512).unwrap();
+        assert_eq!(rest.1, 512);
+        assert!(Arc::ptr_eq(&first.2, &rest.2));
+        let second = reserve(SCRATCH_BYTES).unwrap();
+        assert!(!Arc::ptr_eq(&first.2, &second.2));
+        drop(first);
+        assert!(reserve(512).is_none());
+        drop(rest);
+        let reused = output_buffer_in(&pool, 512, |_| panic!("should reuse")).unwrap();
+        assert_eq!(reused.1, 0);
+        assert!(!Arc::ptr_eq(&second.2, &reused.2));
+        assert!(reserve(SCRATCH_BYTES + 1).is_none());
+        assert!(reserve(u64::MAX).is_none());
+    }
 
-        let extras: Vec<_> = (0..2).map(|_| reserve(SCRATCH_BYTES).2.unwrap()).collect();
-        drop(extras);
-        let (_, at, packed) = reserve(512);
-        assert_eq!(at, 512);
-        assert!(Arc::ptr_eq(&reused, &packed.unwrap()));
-        let pool = pool.lock().unwrap();
-        assert_eq!(pool.len(), 3);
-        assert!(pool.iter().filter(|a| Arc::strong_count(a) == 1).count() <= 1);
+    #[test]
+    fn scratch_allocation_is_unlocked_and_failure_allows_retry() {
+        let pool = Mutex::new(ScratchPool::<u64>::new());
+        assert!(output_buffer_in(&pool, 512, |_| {
+            assert!(output_buffer_in(&pool, 512, |_| panic!("concurrent allocation")).is_none());
+            None
+        }).is_none());
+        assert!(output_buffer_in(&pool, 512, Some).is_some());
     }
 
     fn layout(
@@ -607,10 +632,7 @@ mod tests {
                 let (output, output_at, scratch) =
                     output_buffer(output_bytes as u64, make_output).expect("scratch output");
                 assert_ne!(output_at, 0, "test a nonzero scratch offset");
-                assert!(Arc::ptr_eq(
-                    _dummy.2.as_ref().expect("pooled dummy"),
-                    scratch.as_ref().expect("pooled output"),
-                ));
+                assert!(Arc::ptr_eq(&_dummy.2, &scratch));
                 let readback = buffer(
                     &device,
                     D3D12_HEAP_TYPE_READBACK,

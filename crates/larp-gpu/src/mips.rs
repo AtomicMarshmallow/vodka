@@ -1931,8 +1931,8 @@ pub(crate) fn kept_bytes() -> u64 {
 
 /// The store's look at the card's memory once per frame (`Host::mips_send`,
 /// larpcity #3035): avoids acquiring the global `MIPS` mutex on every split
-/// submission within the same frame. The pools' heaps are compacted instead
-/// every fourth submission ([`compact`], LarpCity PR #5691).
+/// submission within the same frame. Check the pools at most once a frame,
+/// and only walk their heaps under memory pressure (LarpCity PR #5691).
 ///
 /// NOTE: Do NOT call `ID3D12Device1::SetResidencyPriority` on `Hosted::made()`
 /// resources — they are placed resources (`CreatePlacedResource` inside D3D12MA
@@ -1941,13 +1941,12 @@ pub(crate) fn kept_bytes() -> u64 {
 pub(crate) fn submission() {
     static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
-    if LAST_TRIM_FRAME.load(Relaxed) != frame && LAST_TRIM_FRAME.swap(frame, Relaxed) != frame {
-        with_mips(|m| m.store.trim());
+    if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
+        return;
     }
-    // The heaps' compaction, every fourth submission unless opted out
-    // (`LARP_COMPACT_TEXTURES=0`), under the handles' lock.
-    if compact_enabled() && COMPACT_LOOKS.fetch_add(1, Relaxed) % COMPACT_EVERY == 0 {
-        with_mips(compact);
+    with_mips(|m| m.store.trim());
+    if compact_enabled() {
+        check_compaction();
     }
 }
 
@@ -1961,7 +1960,7 @@ pub(crate) fn submission() {
 // for nothing. So while the pools' free space is past their slack
 // (`crate::texheap::compaction_wanted`), the textures of the heaps that hold
 // least (at most half their size, `crate::texheap::sparse`) are moved into
-// the free space of fuller heaps, a few each submission: kept ones
+// the free space of fuller heaps, a few each frame: kept ones
 // (`Store::kept`) are dropped, shown ones copied on the card into a texture
 // placed there (`crate::texheap::relocate`, never a new heap) which the
 // handles showing them show from then on, as a change's texture is (the
@@ -1990,12 +1989,9 @@ const COMPACT_MOST_TEXTURES: usize = 48;
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
-/// Submissions between two looks.
-const COMPACT_EVERY: u64 = 4;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
 
-static COMPACT_LOOKS: AtomicU64 = AtomicU64::new(0);
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -2033,35 +2029,19 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
     Some(u32::from(desc.MipLevels) * slices)
 }
 
-/// One look of the compaction (comment above), under the handles' lock.
-/// Called from [`submission`]; `host.rs` needs no change: the cadence hook
-/// is `submission` (per `Host::mips_send`) and the card-memory hook is
-/// `crate::frame`'s `pressure_tick`.
-pub(crate) fn compact(m: &mut Mips) {
-    let (Some([_, pooled, all]), Some([_, taken_all])) = (crate::texheap::blocks(), crate::texheap::bytes()) else {
-        return;
-    };
-    // The heaps of one texture each are full: what is taken in the pools.
-    let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
-    // Budget-aware gate (VODKA v0.6.0): relocating textures copies up to 32 MiB
-    // on the graphics queue (0.5-1.5 ms GPU time), so only compact when VRAM is
-    // approaching or exceeding target (within 256 MiB headroom) unless the user
-    // explicitly sets `LARP_COMPACT_TEXTURES=always`.
+/// Heap statistics take allocator locks. Check pressure first and sample
+/// fragmentation without holding up streaming workers on the handles lock.
+/// The move itself always rechecks the live handles and the allocator.
+fn check_compaction() {
     static COMPACT_ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let always = *COMPACT_ALWAYS.get_or_init(|| {
         std::env::var("LARP_COMPACT_TEXTURES")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
     });
-    let (card_near, card_over) = match crate::cardmem::figures() {
-        Some(f) => {
-            let target = f.target();
-            (f.used > target.saturating_sub(256 << 20), f.used > target)
-        }
-        None => (false, false),
-    };
-    if !always && !card_near {
-        return;
-    }
+    let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
+    let Some(card_over) = compaction_pressure(figures, always) else { return };
+    let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
+    let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
     if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
         return;
     }
@@ -2069,6 +2049,24 @@ pub(crate) fn compact(m: &mut Mips) {
     if sparse.is_empty() || free == 0 {
         return;
     }
+    // Under pressure we can retry on the next frame if a worker is
+    // publishing a change. Never stall a submission for optional upkeep.
+    if let Ok(mut guard) = MIPS.try_lock()
+        && let Some(m) = guard.as_mut()
+    {
+        compact(m, &sparse);
+    }
+}
+
+fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool> {
+    match figures {
+        Some((used, target)) if always || used > target.saturating_sub(256 << 20) => Some(used > target),
+        _ if always => Some(false),
+        _ => None,
+    }
+}
+
+fn compact(m: &mut Mips, sparse: &[u64]) {
     let Some(host) = crate::host::host() else { return };
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
     // Kept textures there go first: nothing shows them.
@@ -3319,7 +3317,18 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::kept_limit;
+    use super::{compaction_pressure, kept_limit};
+
+    #[test]
+    fn heap_scans_require_pressure_or_an_explicit_override() {
+        let target = 7000 << 20;
+        assert_eq!(compaction_pressure(None, false), None);
+        assert_eq!(compaction_pressure(None, true), Some(false));
+        assert_eq!(compaction_pressure(Some((target - (256 << 20), target)), false), None);
+        assert_eq!(compaction_pressure(Some((target - 1, target)), false), Some(false));
+        assert_eq!(compaction_pressure(Some((target + 1, target)), false), Some(true));
+        assert_eq!(compaction_pressure(Some((0, target)), true), Some(false));
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {

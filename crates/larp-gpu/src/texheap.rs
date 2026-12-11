@@ -70,18 +70,27 @@ unsafe extern "C" {
     ) -> HRESULT;
 }
 
-/// Top-tier block sizes. Keep the branch's compact mode below a 10 GiB local budget.
+// Larger blocks amortize driver heap creation across bursts of streaming.
+// The two busiest non-target pools each use half of this size. Keep small
+// blocks for constrained cards and respect the launcher's VRAM limit.
 const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
+const BLOCK_STREAMING: u64 = 128 << 20;
 
-fn select_block_size(override_mb: Option<&str>, tight_budget: bool) -> u64 {
+fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
     if let Some(raw) = override_mb
         && let Ok(mb) = raw.trim().parse::<u64>()
         && (8..=256).contains(&mb)
     {
         return mb << 20;
     }
-    if tight_budget { BLOCK_COMPACT } else { BLOCK }
+    match figures {
+        Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
+            BLOCK_STREAMING
+        }
+        Some(_) => BLOCK_COMPACT,
+        None => BLOCK,
+    }
 }
 
 /// The heap size of the pools now: the allocator's base block
@@ -111,7 +120,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     // Query budget before entering `OnceLock::get_or_init` to avoid any re-entrancy
     // through `cardmem::look() -> texheap::bytes()`.
     let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
-    let block = select_block_size(override_mb.as_deref(), crate::cardmem::tight_budget());
+    let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures());
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -290,6 +299,11 @@ const COMPACT_SLACK_BLOCKS: u64 = 3;
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
+    block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
+}
+
+/// Same pass, including allocated bytes for compaction.
+pub(crate) fn block_usage() -> Option<[u64; 4]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
@@ -297,7 +311,7 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled);
         larp_d3d12ma_bytes(allocator.raw, &mut all, &mut taken);
     }
-    Some([count, pooled, all])
+    Some([count, pooled, all, taken])
 }
 
 #[cfg(test)]
@@ -411,12 +425,18 @@ mod tests {
     }
 
     #[test]
-    fn heap_block_override_is_bounded() {
-        assert_eq!(select_block_size(None, true), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, false), BLOCK);
-        assert_eq!(select_block_size(Some(" 8 "), false), 8 << 20);
-        assert_eq!(select_block_size(Some("256"), true), 256 << 20);
-        assert_eq!(select_block_size(Some("7"), true), BLOCK_COMPACT);
-        assert_eq!(select_block_size(Some("257"), false), BLOCK);
+    fn streaming_blocks_require_budget_and_headroom() {
+        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 8 << 30 });
+        let small = card(5 << 30, 0);
+        let roomy = card(7 << 30, 1 << 30);
+        assert_eq!(select_block_size(None, None), BLOCK);
+        assert_eq!(select_block_size(None, small), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, roomy), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, card(7 << 30, 3 << 30)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card(6 << 30, 8 << 30)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
+        assert_eq!(select_block_size(Some("256"), small), 256 << 20);
+        assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
+        assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
     }
 }
