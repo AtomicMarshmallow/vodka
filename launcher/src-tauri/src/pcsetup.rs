@@ -471,6 +471,7 @@ fn check_game_files(game_dir: &Path) -> Check {
 #[derive(Debug, Default)]
 pub struct ShaderPackAudit {
     pub vodka_files: usize,
+    /// Shader files and pack markers that are not VODKA's (see [`is_shader_artifact`]).
     pub foreign_files: Vec<PathBuf>,
     pub foreign_dxil: usize,
     pub has_victory_marker: bool,
@@ -486,6 +487,15 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
     [root.join("shader-replace"), source_shaders]
         .into_iter()
         .find(|p| p.is_dir())
+}
+
+/// Whether `lower` (a lower-case file name) is a file the game reads from
+/// `shader-replace/` (`.dxil`, `.views`, `.interface`) or a shader pack's
+/// marker. Only these count as foreign and are removed: anything else (the
+/// folder may be set to the wrong place, e.g. beside vodka.exe) is left alone.
+fn is_shader_artifact(lower: &str) -> bool {
+    lower == ".shader-pack-version"
+        || [".dxil", ".views", ".interface"].iter().any(|ext| lower.ends_with(ext))
 }
 
 /// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs
@@ -513,7 +523,7 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         let lower = name.to_ascii_lowercase();
         if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
             audit.vodka_files += 1;
-        } else {
+        } else if is_shader_artifact(&lower) {
             if lower == ".shader-pack-version" {
                 audit.has_victory_marker = true;
             }
@@ -947,6 +957,10 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let shipped = SHIPPED_SHADERS[0];
         fs::write(dir.join(shipped), b"vodka").unwrap();
+        // Not shader files (as when the folder is set beside vodka.exe): never touched.
+        for other in ["vodka.exe", "launcher-config.json", "readme.txt"] {
+            fs::write(dir.join(other), b"keep").unwrap();
+        }
 
         let mut cfg = Config::default();
         cfg.paths.shader_replace = dir.clone();
@@ -966,6 +980,9 @@ mod tests {
         assert!(dir.join(shipped).is_file(), "VODKA's shipped file must remain");
         assert!(!dir.join(".shader-pack-version").exists());
         assert!(!dir.join("a53a7977fe762268.compute.dxil").exists());
+        for other in ["vodka.exe", "launcher-config.json", "readme.txt"] {
+            assert!(dir.join(other).is_file(), "{other} must remain");
+        }
 
         let after = check_shader_replace(&cfg, temp.path());
         assert_eq!(after.status, Status::Ok);
