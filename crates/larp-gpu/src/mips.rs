@@ -1999,10 +1999,25 @@ pub(crate) fn compact(m: &mut Mips) {
     };
     // The heaps of one texture each are full: what is taken in the pools.
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
-    // Past the card's target, the streaming pressure thins textures
-    // (`crate::cardmem`): space stranded in the heaps is then worth moving
-    // for even where it is a small share of them.
-    let card_over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+    // Budget-aware gate (VODKA v0.6.0): relocating textures copies up to 32 MiB
+    // on the graphics queue (0.5-1.5 ms GPU time), so only compact when VRAM is
+    // approaching or exceeding target (within 256 MiB headroom) unless the user
+    // explicitly sets `LARP_COMPACT_TEXTURES=always`.
+    static COMPACT_ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let always = *COMPACT_ALWAYS.get_or_init(|| {
+        std::env::var("LARP_COMPACT_TEXTURES")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
+    });
+    let (card_near, card_over) = match crate::cardmem::figures() {
+        Some(f) => {
+            let target = f.target();
+            (f.used > target.saturating_sub(256 << 20), f.used > target)
+        }
+        None => (false, false),
+    };
+    if !always && !card_near {
+        return;
+    }
     if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
         return;
     }
