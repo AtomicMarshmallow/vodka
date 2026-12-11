@@ -464,11 +464,14 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
     let taken = menu::input_with_keys(held, anything, &raw_vks);
     keys.retain(|key| key.virtual_key != 0x76);
     mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
+    let holding = larp_gpu::pipeline::holding_input();
+    larp_gpu::framewarp::set_menu_locked(taken || holding);
     if taken {
-        larp_gpu::framewarp::set_look_locked(true);
         (PadState::default(), Vec::new())
     } else {
-        larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
+        if !holding {
+            larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
+        }
         (pad, keys)
     }
 }

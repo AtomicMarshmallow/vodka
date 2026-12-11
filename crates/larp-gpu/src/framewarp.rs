@@ -123,8 +123,14 @@ static NEAR_MASK_M_BITS: AtomicU32 = AtomicU32::new(0.65f32.to_bits());
 static ASYNC_HZ: AtomicU32 = AtomicU32::new(120);
 
 /// State pushed from `larp-hle` (lock-free atomics).
-static LOOK_LOCKED: AtomicBool = AtomicBool::new(false);
+static BLOCK_LOCKED: AtomicBool = AtomicBool::new(false);
+static MENU_LOCKED: AtomicBool = AtomicBool::new(false);
 static FIRST_PERSON: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn look_locked() -> bool {
+    BLOCK_LOCKED.load(Ordering::Acquire) || MENU_LOCKED.load(Ordering::Acquire)
+}
 
 /// Telemetry counters.
 static ACTIVE_BACKEND: AtomicU8 = AtomicU8::new(0); // 0=idle, 1=nvidia-ngx, 2=native-gather, 3=native-scatter
@@ -334,7 +340,7 @@ pub fn update_mouse_scale(sens_x_rad_per_count: f32, sens_y_rad_per_count: f32, 
 /// `dx > 0` = mouse moved right; `dy < 0` = mouse moved up.
 #[inline]
 pub fn record_mouse_counts(dx: i32, dy: i32) {
-    if !active() || (dx == 0 && dy == 0) || LOOK_LOCKED.load(Ordering::Relaxed) {
+    if !active() || (dx == 0 && dy == 0) || look_locked() {
         return;
     }
     let sx = f32::from_bits(LIVE_SENS_X_BITS.load(Ordering::Relaxed)) as f64;
@@ -378,11 +384,19 @@ pub fn mark_input_consumed() {
     }
 }
 
-/// Called from `larp-hle::mouselook` / `gameinput` when look is locked or unlocked
-/// (menus, weapon wheel, map, hotwiring, cutscenes, focus loss).
+/// Called from `larp-hle::mouselook` when `LookInputBlock` locks or unlocks
+/// camera rotation (cutscenes, minigames, menus). Does NOT depend on mouse
+/// capture so controller play remains unlocked.
 #[inline]
 pub fn set_look_locked(locked: bool) {
-    LOOK_LOCKED.store(locked, Ordering::Release);
+    BLOCK_LOCKED.store(locked, Ordering::Release);
+}
+
+/// Called from `larp-hle::modules::gameinput` when the F10 settings menu or
+/// startup pipeline hold intercepts input.
+#[inline]
+pub fn set_menu_locked(locked: bool) {
+    MENU_LOCKED.store(locked, Ordering::Release);
 }
 
 /// Called from `larp-hle::firstperson` when switching between 1st-person and 3rd-person.
@@ -407,7 +421,7 @@ pub(crate) fn on_sim_frame_built(frame_id: u64) {
 /// Called from `larp-hle::modules::gameinput` whenever a real controller state
 /// is polled (`rx`, `ry` in `-1.0..=1.0`, up positive).
 pub fn record_stick(rx: f32, ry: f32) {
-    if !active() || LOOK_LOCKED.load(Ordering::Relaxed) {
+    if !active() || look_locked() {
         return;
     }
     let ts = now_ns();
@@ -2201,7 +2215,7 @@ pub(crate) fn record_warp(
     }
 
     // Check look lock & stale look-pull (e.g. menu / pause / loading screen).
-    let locked = LOOK_LOCKED.load(Ordering::Acquire);
+    let locked = look_locked();
     let last_pull = LAST_LOOK_PULL_NS.load(Ordering::Acquire);
     let stale_pull = last_pull != 0 && now.saturating_sub(last_pull) > 500_000_000;
 
@@ -2440,8 +2454,8 @@ pub(crate) fn record_warp(
     eng.prev_view = Some(inputs.view);
 
     if ran {
-        WARPED_FRAMES.fetch_add(1, Ordering::Relaxed);
-        if eng.last_log.elapsed() >= Duration::from_secs(5) {
+        let count = WARPED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        if count == 1 || eng.last_log.elapsed() >= Duration::from_secs(5) {
             eng.last_log = Instant::now();
             tracing::info!(
                 mode = m.label(),
@@ -2449,7 +2463,7 @@ pub(crate) fn record_warp(
                 gpu_us = LAST_GPU_US.load(Ordering::Relaxed),
                 saved_ms = format_args!("{saved_ms:.1}"),
                 warp_deg = format_args!("{turn_deg:.2}"),
-                warped = WARPED_FRAMES.load(Ordering::Relaxed),
+                warped = count,
                 async_extra = ASYNC_EXTRA_FRAMES.load(Ordering::Relaxed),
                 "frame warp: telemetry"
             );
@@ -2617,7 +2631,7 @@ fn async_reproj_loop() {
         let interval = Duration::from_micros(1_000_000 / u64::from(hz));
         std::thread::sleep(interval);
 
-        if LOOK_LOCKED.load(Ordering::Acquire) || crate::dlssfg::is_running() || crate::xefg::presents() {
+        if look_locked() || crate::dlssfg::is_running() || crate::xefg::presents() {
             continue;
         }
         let Some(host) = crate::host::host() else { continue };

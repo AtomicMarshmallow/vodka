@@ -236,12 +236,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     let was_locked = LOOK_LOCKED_BY_BLOCK.swap(block_locked, Ordering::Relaxed);
     if block_locked != was_locked {
-        larp_gpu::framewarp::set_look_locked(
-            block_locked
-                || RIGHT_STICK_OVERRIDE.load(Ordering::Relaxed)
-                || STICK_ROUTED.load(Ordering::Relaxed)
-                || !CAPTURED.load(Ordering::Relaxed),
-        );
+        larp_gpu::framewarp::set_look_locked(block_locked);
         tracing::info!(
             locked = block_locked,
             "mouse aiming: LookInputBlock camera-look lock state changed"
