@@ -7094,6 +7094,11 @@ impl Host {
             return;
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        // Flush any pending alias-pool tile mappings on the graphics queue
+        // ahead of uploads into newly created tiled alias-pool buffers
+        // (`shadow::owned_copy`), and order the copy queue behind `tiles_fence`
+        // so it never writes into unmapped or still-in-flight aliased tiles.
+        crate::poolheap::send(self);
         if !up.is_empty() {
             let copies: Vec<_> = up
                 .iter()
@@ -7106,6 +7111,7 @@ impl Host {
                     len: send.len,
                 })
                 .collect();
+            self.copies_behind_tiles();
             self.copy_send(number, &copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
@@ -10415,6 +10421,9 @@ impl Host {
         self.pieces_send(this_submission);
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
+        // Flush alias-pool tile mappings first in case any texture target is
+        // a newly created tiled alias-pool member.
+        crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, prelude_sends.as_mut());
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used

@@ -411,6 +411,11 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
         }
     });
+    // Signal `tiles_fence` on the graphics queue after all alias-pool tile
+    // mappings so the copy queue (`Host::copies_behind_tiles` in `small_send`)
+    // waits for both the tile mappings and any earlier graphics flights using
+    // those physical tiles before copying into a newly mapped tiled buffer.
+    host.geometry_tiles_sent();
 }
 
 enum Why {
