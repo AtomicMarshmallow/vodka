@@ -1384,6 +1384,18 @@ fn keep_sr_with_rr() -> bool {
     *KEEP.get_or_init(|| crate::enabled_by_default("LARP_DLSS_KEEP_SR"))
 }
 
+// A first frame rendered with RR can leave the SR slot empty until a
+// cutscene. Create that fallback once alongside the first RR feature when
+// the adapter has room. Never extend G-buffer lifetimes across scene cuts.
+fn prewarm_room(budget: u64, used: u64) -> bool {
+    budget >= 10 << 30 && budget.saturating_sub(used) >= 2 << 30
+}
+
+fn prewarm_sr() -> bool {
+    keep_sr_with_rr() && crate::enabled_by_default("LARP_RR_PREWARM_SR")
+        && crate::cardmem::figures().is_some_and(|m| prewarm_room(m.budget, m.used))
+}
+
 impl Feature {
     fn needs_reset(&self, dispatch: u64, reset: bool) -> bool {
         reset || self.last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch)
@@ -1712,6 +1724,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 if succeeded(result) {
                     if !keep_sr_with_rr() {
                         release_idle(&ctx.feature);
+                    } else if made && dispatch == 1 && prewarm_sr() {
+                        let sr = FeatureRequest { packed: None, ..request };
+                        let (standby, created) = ensure_feature(ngx, ctx, &ctx.feature, raw, render, sr);
+                        if created {
+                            state.after_foreign(list);
+                        }
+                        if let Some(standby) = standby {
+                            list.hold(Box::new(standby));
+                        } else if created {
+                            // A speculative failure must not prevent a later real SR request.
+                            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.refused == Some(sr) {
+                                slot.refused = None;
+                            }
+                        }
                     }
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
@@ -1851,6 +1878,14 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{perf_quality, sanitize_pre_exposure};
+
+    #[test]
+    fn sr_prewarm_respects_budget_and_available_room() {
+        assert!(!super::prewarm_room(8 << 30, 1 << 30));
+        assert!(!super::prewarm_room(11 << 30, 10 << 30));
+        assert!(!super::prewarm_room(11 << 30, 12 << 30));
+        assert!(super::prewarm_room(11 << 30, 9 << 30));
+    }
 
     #[test]
     fn sanitize_pre_exposure_guards_non_finite_and_non_positive() {

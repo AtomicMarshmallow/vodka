@@ -811,12 +811,8 @@ mod sampler {
             out.push(("frame warp", "Reflex 2 ready".into(), Tone::Dim));
             return out;
         }
-        let saved = if fw.saved_ms >= 99.95 {
-            format!("-{:.0}ms", fw.saved_ms)
-        } else {
-            format!("-{:.1}ms", fw.saved_ms)
-        };
-        out.push(("frame warp", format!("Reflex 2 {saved}"), Tone::Rgb(super::super::ok_rgb())));
+        out.push(("frame warp", "Reflex 2".into(), Tone::Rgb(super::super::ok_rgb())));
+        out.push(("input age", format!("{:.1} ms", fw.age_ms), Tone::Value));
         let gpu_ms = fw.gpu_us as f64 / 1000.0;
         out.push(("warp gpu", format!("{gpu_ms:.2} ms  {:.1} deg", fw.warp_deg), Tone::Value));
         out
@@ -835,7 +831,7 @@ mod sampler {
                     missing_dll: true,
                     trusted: false,
                     gpu_us: 0,
-                    saved_ms: 0.0,
+                    age_ms: 0.0,
                     warp_deg: 0.0,
                     warped_frames: 0,
                 },
@@ -844,7 +840,7 @@ mod sampler {
                     missing_dll: false,
                     trusted: false,
                     gpu_us: 0,
-                    saved_ms: 0.0,
+                    age_ms: 0.0,
                     warp_deg: 0.0,
                     warped_frames: 0,
                 },
@@ -853,7 +849,7 @@ mod sampler {
                     missing_dll: false,
                     trusted: true,
                     gpu_us: 120,
-                    saved_ms: 21.6,
+                    age_ms: 21.6,
                     warp_deg: 1.4,
                     warped_frames: 100,
                 },

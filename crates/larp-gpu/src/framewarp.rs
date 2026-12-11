@@ -1,29 +1,8 @@
 //! Experimental NVIDIA Reflex 2 Frame Warp (`nvngx_latewarp.dll`, NGX Feature ID 15).
 //!
-//! **Disabled by default** (`LARP_FRAME_WARP=off` / `frame_warp = off`). When
-//! off, every hook reduces to a single relaxed atomic load: 0 bytes VRAM and
-//! 0 us CPU/GPU overhead.
-//!
-//! # How it works
-//! 1. **Per-frame input snapshot:** `mouselook` and `gameinput` track monotonic
-//!    raw mouse counts and integrated right-stick units. When `dlssfg::dispatched`
-//!    captures a frame's depth buffer and rendered camera (`View`), it attaches
-//!    the exact consumed-input snapshot (`ConsumedInput`) that produced that
-//!    frame — eliminating 1–2 frame phase drift and camera stutter-stepping.
-//! 2. **Online calibration & trust gate:** Following `reflex2-framewarp-reshade`,
-//!    a 15-frame median window learns the true radians-per-mouse-count (and
-//!    radians-per-stick-unit) directly from consecutive rendered cameras. An axis
-//!    only warps while its prediction error stays tight (`trust >= TRUST_ON`);
-//!    during cutscenes, menus, driving auto-center, or heavy 3rd-person camera
-//!    smoothing, trust drops immediately so the camera never snaps back and forth.
-//! 3. **Clean single-pass gather path in `nvngx_latewarp.dll`:** By passing the
-//!    four row-major camera matrix pointers (`WorldToViewMatrix`,
-//!    `ViewToClipMatrix`, `PrevRenderedWorldToViewMatrix`,
-//!    `PrevRenderedViewToClipMatrix`) with `Latewarp.MatrixBuffer = null` and
-//!    soft-clamping rotation below `2.0 deg` by default (`LARP_FRAME_WARP_MAX_DEG`),
-//!    NVIDIA's runtime selects its clean single-pass gather kernel (Kernel D)
-//!    rather than its scatter+dither path — avoiding Swiss-cheese gaps when DLSS
-//!    renders depth below output resolution.
+//! The look latch and pad polls publish coherent watermarks. At presentation,
+//! estimate only the motion newer than the rendered view, with a radial angle
+//! budget and an orbit inferred from recent camera positions. Keep UI unwarped.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -42,7 +21,7 @@ use crate::host::Host;
 /// NVIDIA NGX Feature ID 15 (`NVSDK_NGX_Feature_Reserved15` = Reflex 2 Latewarp).
 const NGX_FEATURE_LATEWARP: i32 = 15;
 
-/// Selection mode (`LARP_FRAME_WARP` / `settings.ini` `frame_warp`).
+/// Selection mode (`settings.ini` `frame_warp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Mode {
@@ -90,7 +69,13 @@ static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 static BLOCK_LOCKED: AtomicBool = AtomicBool::new(false);
 static MENU_LOCKED: AtomicBool = AtomicBool::new(false);
 static FIRST_PERSON: AtomicBool = AtomicBool::new(false);
-static LIVE_INVERT_Y: AtomicBool = AtomicBool::new(false);
+static VEHICLE: AtomicBool = AtomicBool::new(false);
+static TRACE: AtomicBool = AtomicBool::new(false);
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub fn set_vehicle(on: bool) {
+    VEHICLE.store(on, Ordering::Relaxed);
+}
 
 #[inline]
 fn look_locked() -> bool {
@@ -99,7 +84,7 @@ fn look_locked() -> bool {
 
 /// Live telemetry counters (lock-free reads for expanded F9 overlay & F10 status).
 static LAST_GPU_US: AtomicU32 = AtomicU32::new(0);
-static LAST_SAVED_MS_X10: AtomicU32 = AtomicU32::new(0);
+static LAST_AGE_MS_X10: AtomicU32 = AtomicU32::new(0);
 static LAST_WARP_DEG_X100: AtomicU32 = AtomicU32::new(0);
 /// `0` = idle/armed, `1` = NVIDIA Reflex 2 (NGX) active.
 static ACTIVE_BACKEND: AtomicU8 = AtomicU8::new(0);
@@ -107,20 +92,10 @@ static TRUSTED_NOW: AtomicBool = AtomicBool::new(false);
 static WARPED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static SKIPPED_FRAMES: AtomicU64 = AtomicU64::new(0);
 
-/// Initializes mode and tunables from `LARP_FRAME_WARP*` environment variables once.
+/// Initializes optional tuning overrides from `LARP_FRAME_WARP*` environment variables once.
 pub fn init_from_env() {
     ENV_INIT.get_or_init(|| {
-        if let Ok(v) = std::env::var("LARP_FRAME_WARP")
-            && let Some(m) = Mode::parse(&v)
-        {
-            MODE.store(m as u8, Ordering::Release);
-            if m != Mode::Off {
-                tracing::info!(
-                    mode = m.label(),
-                    "frame warp: enabled via LARP_FRAME_WARP (NVIDIA Reflex 2 experimental)"
-                );
-            }
-        }
+        TRACE.store(std::env::var("LARP_FRAME_WARP_TRACE").as_deref() == Ok("1"), Ordering::Relaxed);
         if let Ok(v) = std::env::var("LARP_FRAME_WARP_WITH_FG") {
             let on = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
             WITH_FG.store(on, Ordering::Relaxed);
@@ -140,11 +115,12 @@ pub fn init_from_env() {
     });
 }
 
-/// Live toggle from settings / F10 menu.
+/// Selected only by the manual frame_warp entry in settings.ini.
 pub fn set_mode(mode: Mode) {
     init_from_env();
     let prev = MODE.swap(mode as u8, Ordering::AcqRel);
     if prev != mode as u8 {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
         tracing::info!(mode = mode.label(), "frame warp: mode changed");
         if mode == Mode::Off {
             ACTIVE_BACKEND.store(0, Ordering::Relaxed);
@@ -186,7 +162,7 @@ pub(crate) struct OverlayStats {
     pub(crate) missing_dll: bool,
     pub(crate) trusted: bool,
     pub(crate) gpu_us: u64,
-    pub(crate) saved_ms: f32,
+    pub(crate) age_ms: f32,
     pub(crate) warp_deg: f32,
     pub(crate) warped_frames: u64,
 }
@@ -204,7 +180,7 @@ pub(crate) fn overlay_stats() -> Option<OverlayStats> {
         missing_dll,
         trusted: TRUSTED_NOW.load(Ordering::Relaxed),
         gpu_us: u64::from(LAST_GPU_US.load(Ordering::Relaxed)),
-        saved_ms: LAST_SAVED_MS_X10.load(Ordering::Relaxed) as f32 / 10.0,
+        age_ms: LAST_AGE_MS_X10.load(Ordering::Relaxed) as f32 / 10.0,
         warp_deg: LAST_WARP_DEG_X100.load(Ordering::Relaxed) as f32 / 100.0,
         warped_frames: WARPED_FRAMES.load(Ordering::Relaxed),
     })
@@ -222,10 +198,10 @@ pub fn status() -> String {
         return "NVIDIA Reflex 2 (calibrating camera...)".to_owned();
     }
     let gpu_us = LAST_GPU_US.load(Ordering::Relaxed);
-    let saved = LAST_SAVED_MS_X10.load(Ordering::Relaxed) as f32 / 10.0;
+    let age = LAST_AGE_MS_X10.load(Ordering::Relaxed) as f32 / 10.0;
     let deg = LAST_WARP_DEG_X100.load(Ordering::Relaxed) as f32 / 100.0;
     if gpu_us > 0 {
-        format!("NVIDIA Reflex 2 (NGX) | {gpu_us} us GPU | -{saved:.1} ms | {deg:.2} deg")
+        format!("NVIDIA Reflex 2 (NGX) | {gpu_us} us GPU | input age {age:.1} ms | {deg:.2} deg")
     } else {
         "NVIDIA Reflex 2 (NGX)".to_owned()
     }
@@ -238,21 +214,9 @@ pub fn status() -> String {
 /// Fixed-point scale for integrated controller stick units (`sx * dt`, 1e-6 precision).
 const STICK_SCALE: f64 = 1_000_000.0;
 
-/// Monotonic cumulative raw mouse counts (lock-free, updated on raw-input thread).
-static LIVE_MOUSE_X: AtomicI64 = AtomicI64::new(0);
-static LIVE_MOUSE_Y: AtomicI64 = AtomicI64::new(0);
 /// Monotonic cumulative shaped right-stick integral (`sx * dt`, `sy * dt` * `STICK_SCALE`).
 static LIVE_STICK_X: AtomicI64 = AtomicI64::new(0);
 static LIVE_STICK_Y: AtomicI64 = AtomicI64::new(0);
-
-/// Consumed input snapshots updated right when the title reads mouse (`look_returned`)
-/// or polls the pad (`gameinput`).
-static CONSUMED_MOUSE_X: AtomicI64 = AtomicI64::new(0);
-static CONSUMED_MOUSE_Y: AtomicI64 = AtomicI64::new(0);
-static CONSUMED_MOUSE_TS: AtomicU64 = AtomicU64::new(0);
-static CONSUMED_STICK_X: AtomicI64 = AtomicI64::new(0);
-static CONSUMED_STICK_Y: AtomicI64 = AtomicI64::new(0);
-static CONSUMED_STICK_TS: AtomicU64 = AtomicU64::new(0);
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -265,31 +229,32 @@ fn now_ns() -> u64 {
 /// camera in `dlssfg::dispatched()`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ConsumedInput {
-    pub(crate) ts_ns: u64,
+    mouse_ts: u64,
+    stick_ts: u64,
+    scale: [f64; 2],
+    generation: u64,
+    first: bool,
+    vehicle: bool,
+    frame_ns: u64,
     pub(crate) mouse_x: i64,
     pub(crate) mouse_y: i64,
     pub(crate) stick_x: i64,
     pub(crate) stick_y: i64,
 }
 
-/// Captures the exact consumed input totals at the moment a frame's camera is
-/// tagged in `dlssfg::dispatched()`.
+/// Snapshot both axes and both devices under one lock at viewport capture.
 pub(crate) fn snapshot_consumed() -> ConsumedInput {
-    let mt = CONSUMED_MOUSE_TS.load(Ordering::Acquire);
-    let st = CONSUMED_STICK_TS.load(Ordering::Acquire);
-    ConsumedInput {
-        ts_ns: mt.max(st),
-        mouse_x: CONSUMED_MOUSE_X.load(Ordering::Acquire),
-        mouse_y: CONSUMED_MOUSE_Y.load(Ordering::Acquire),
-        stick_x: CONSUMED_STICK_X.load(Ordering::Acquire),
-        stick_y: CONSUMED_STICK_Y.load(Ordering::Acquire),
+    if !active() {
+        return ConsumedInput::default();
     }
-}
-
-/// Called from `larp-hle::mouselook` when Y-inversion or sensitivity changes.
-#[inline]
-pub fn update_mouse_scale(_sens_x: f32, _sens_y: f32, invert_y: bool) {
-    LIVE_INVERT_Y.store(invert_y, Ordering::Relaxed);
+    let tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+    ConsumedInput {
+        generation: GENERATION.load(Ordering::Acquire),
+        first: FIRST_PERSON.load(Ordering::Relaxed),
+        vehicle: VEHICLE.load(Ordering::Relaxed),
+        frame_ns: now_ns(),
+        ..tracker.consumed
+    }
 }
 
 /// Called from `larp-hle::mouselook`'s dedicated raw-input thread on every `WM_INPUT`
@@ -299,39 +264,43 @@ pub fn record_mouse_counts(dx: i32, dy: i32) {
     if !active() || (dx == 0 && dy == 0) || look_locked() {
         return;
     }
-    let nx = LIVE_MOUSE_X.fetch_add(i64::from(dx), Ordering::AcqRel) + i64::from(dx);
-    let ny = LIVE_MOUSE_Y.fetch_add(i64::from(dy), Ordering::AcqRel) + i64::from(dy);
-    let ts = now_ns();
-    if let Ok(mut tracker) = POSE.try_lock() {
-        tracker.push_mouse(ts, nx, ny);
+    let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y) = tracker.live_mouse;
+    tracker.push_mouse(now_ns(), x + i64::from(dx), y + i64::from(dy));
+}
+
+pub fn mark_input_consumed(scale: [f32; 2]) {
+    if active() {
+        let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.consumed.scale = scale.map(f64::from);
+        tracker.consume_mouse(now_ns());
     }
 }
 
-/// Called from `larp-hle::mouselook::look_returned` right when the title's camera
-/// simulation consumes look input for the frame being built.
-#[inline]
-pub fn mark_input_consumed() {
-    if !active() {
-        return;
+pub fn discard_mouse() {
+    if active() {
+        let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+        if tracker.live_mouse != (tracker.consumed.mouse_x, tracker.consumed.mouse_y) {
+            tracker.consume_mouse(now_ns());
+            GENERATION.fetch_add(1, Ordering::AcqRel);
+        }
     }
-    let ts = now_ns();
-    let mx = LIVE_MOUSE_X.load(Ordering::Acquire);
-    let my = LIVE_MOUSE_Y.load(Ordering::Acquire);
-    CONSUMED_MOUSE_X.store(mx, Ordering::Release);
-    CONSUMED_MOUSE_Y.store(my, Ordering::Release);
-    CONSUMED_MOUSE_TS.store(ts, Ordering::Release);
 }
 
 /// Called from `larp-hle::mouselook` when `LookInputBlock` locks or unlocks camera look.
 #[inline]
 pub fn set_look_locked(locked: bool) {
-    BLOCK_LOCKED.store(locked, Ordering::Release);
+    if BLOCK_LOCKED.swap(locked, Ordering::AcqRel) != locked {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 /// Called from `larp-hle::modules::gameinput` while F10 settings menu or startup hold is active.
 #[inline]
 pub fn set_menu_locked(locked: bool) {
-    MENU_LOCKED.store(locked, Ordering::Release);
+    if MENU_LOCKED.swap(locked, Ordering::AcqRel) != locked {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 /// Called from `larp-hle::firstperson` when switching between 1st-person and 3rd-person.
@@ -349,9 +318,9 @@ pub fn record_stick(rx: f32, ry: f32) {
     let ts = now_ns();
     let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
     let (sx, sy) = tracker.integrate_stick(ts, rx, ry);
-    CONSUMED_STICK_X.store(sx, Ordering::Release);
-    CONSUMED_STICK_Y.store(sy, Ordering::Release);
-    CONSUMED_STICK_TS.store(ts, Ordering::Release);
+    tracker.consumed.stick_x = sx;
+    tracker.consumed.stick_y = sy;
+    tracker.consumed.stick_ts = ts;
 }
 
 /// Radial deadzone + gentle quadratic curve for analog stick input.
@@ -375,7 +344,7 @@ const CAL_WINDOW: usize = 15;
 const CAL_MIN_SAMPLES: usize = 8;
 const TRUST_MOST: i32 = 24;
 const TRUST_ON: i32 = 10;
-const TRUST_CUT: i32 = 6;
+const TRUST_CUT: i32 = 3;
 
 #[derive(Clone, Debug)]
 pub(crate) struct AxisCalibrator {
@@ -407,17 +376,37 @@ impl AxisCalibrator {
     }
 
     #[inline]
+    #[cfg(test)]
     pub(crate) fn is_trusted(&self) -> bool {
         self.known && self.trust >= TRUST_ON
     }
 
     #[inline]
+    #[cfg(test)]
     pub(crate) fn per_unit(&self) -> f64 {
         if self.is_trusted() { self.per_unit } else { 0.0 }
     }
 
-    pub(crate) fn drop_trust(&mut self) {
-        self.trust = 0;
+    fn reset(&mut self) {
+        *self = Self::new(self.min_delta, self.max_delta, self.min_abs_per_unit);
+    }
+
+    fn observe_mouse(&mut self, delta: f64, angle: f64, scale: f64, old: f64) {
+        if (delta != 0.0 || self.known) && scale.is_finite() && scale.abs() >= self.min_abs_per_unit
+            && (!self.known || (scale - old).abs() > 0.04 * old.abs())
+        {
+            self.reset();
+            self.per_unit = scale;
+            self.known = true;
+            self.trust = 5;
+        }
+        self.measure(delta, angle);
+    }
+
+    fn weighted_scale(&self) -> f64 {
+        if !self.known { return 0.0; }
+        let weight = (self.trust as f64 / TRUST_ON as f64).clamp(0.0, 1.0);
+        self.per_unit * weight * weight * (3.0 - 2.0 * weight)
     }
 
     /// Updates calibration from one observed frame transition (`delta` input units
@@ -433,9 +422,9 @@ impl AxisCalibrator {
         if self.known {
             let told = self.per_unit * delta;
             let off = (angle - told).abs();
-            // Tolerance: 1.5 units + 12% of predicted turn (allows minor frame jitter
+            // Tolerance: up to 1.5 units + 20% of predicted turn (allows minor frame jitter
             // while rejecting wrong sensitivity, ADS zoom changes, or heavy 3P lag).
-            let tol = 1.5 * self.per_unit.abs() + 0.12 * told.abs();
+            let tol = (1.5 * self.per_unit.abs()).min(0.0025) + 0.20 * told.abs();
             if off <= tol {
                 self.trust = (self.trust + 1).min(TRUST_MOST);
             } else {
@@ -460,6 +449,11 @@ impl AxisCalibrator {
             .filter(|&&v| (v - middle).abs() <= 0.15 * middle.abs())
             .count();
         if middle.abs() >= self.min_abs_per_unit && agree * 10 >= self.count * 6 {
+            // A smoothed camera can lag input by several frames. Do not let
+            // that transient reverse a known mouse axis or amplify it wildly.
+            if self.known && self.min_delta >= 1.0 && !(0.15..=3.0).contains(&(middle / self.per_unit)) {
+                return;
+            }
             self.per_unit = middle;
             self.known = true;
         }
@@ -474,6 +468,12 @@ struct MouseSample {
 }
 
 struct PoseTracker {
+    consumed: ConsumedInput,
+    live_mouse: (i64, i64),
+    correction: [f64; 2],
+    orbit: Orbit,
+    latest: Option<(View, ConsumedInput)>,
+    budget: f64,
     mouse_history: VecDeque<MouseSample>,
     stick_last_ts_ns: u64,
     stick_rx: f32,
@@ -492,7 +492,13 @@ struct PoseTracker {
 impl PoseTracker {
     fn new() -> Self {
         Self {
-            mouse_history: VecDeque::with_capacity(128),
+            consumed: ConsumedInput::default(),
+            live_mouse: (0, 0),
+            correction: [0.0; 2],
+            orbit: Orbit::default(),
+            latest: None,
+            budget: 0.7,
+            mouse_history: VecDeque::with_capacity(512),
             stick_last_ts_ns: 0,
             stick_rx: 0.0,
             stick_ry: 0.0,
@@ -505,21 +511,23 @@ impl PoseTracker {
         }
     }
 
+    fn consume_mouse(&mut self, ts: u64) {
+        (self.consumed.mouse_x, self.consumed.mouse_y) = self.live_mouse;
+        self.consumed.mouse_ts = ts;
+    }
+
     fn push_mouse(&mut self, ts_ns: u64, x: i64, y: i64) {
-        if self.mouse_history.len() >= 128 {
+        self.live_mouse = (x, y);
+        if self.mouse_history.len() >= 512 {
             self.mouse_history.pop_front();
         }
         self.mouse_history.push_back(MouseSample { ts_ns, x, y });
     }
 
-    fn live_mouse_at(&self, target_ts_ns: u64) -> (i64, i64) {
-        if let Some(s) = self.mouse_history.iter().rev().find(|s| s.ts_ns <= target_ts_ns) {
-            return (s.x, s.y);
-        }
-        (
-            LIVE_MOUSE_X.load(Ordering::Acquire),
-            LIVE_MOUSE_Y.load(Ordering::Acquire),
-        )
+    fn live_mouse_at(&self, target: u64, base: ConsumedInput) -> (i64, i64) {
+        self.mouse_history.iter().rev()
+            .find(|s| s.ts_ns <= target && s.ts_ns > base.mouse_ts)
+            .map_or((base.mouse_x, base.mouse_y), |s| (s.x, s.y))
     }
 
     fn integrate_stick(&mut self, ts_ns: u64, rx: f32, ry: f32) -> (i64, i64) {
@@ -552,88 +560,171 @@ impl PoseTracker {
         (nx, ny)
     }
 
-    /// Observes a newly presented rendered frame, updates online calibrators,
-    /// and returns `(continuous, dyaw_rad, dpitch_rad, trusted)`.
-    fn observe_and_compute_warp(
-        &mut self,
-        view: &View,
-        consumed: ConsumedInput,
-        now: u64,
-        delay_ns: u64,
-        reset: bool,
-    ) -> (bool, f64, f64, bool) {
-        let mut continuous = !reset;
-        if let (Some(prev_v), Some(prev_c)) = (self.prev_view, self.prev_consumed) {
-            let (obs_dyaw, obs_dpitch, pos_jump) = observed_camera_delta(&prev_v, view);
-            if reset || obs_dyaw.abs() > 0.61 || obs_dpitch.abs() > 0.61 || pos_jump > 6.0 {
-                continuous = false;
-                self.mouse_yaw.drop_trust();
-                self.mouse_pitch.drop_trust();
-                self.stick_yaw.drop_trust();
-                self.stick_pitch.drop_trust();
-            } else {
-                let dmx = (consumed.mouse_x - prev_c.mouse_x) as f64;
-                let dmy = (consumed.mouse_y - prev_c.mouse_y) as f64;
-                let dsx = (consumed.stick_x - prev_c.stick_x) as f64 / STICK_SCALE;
-                let dsy = (consumed.stick_y - prev_c.stick_y) as f64 / STICK_SCALE;
-                if dsx.abs() < 1e-6 && dsy.abs() < 1e-6 {
-                    self.mouse_yaw.measure(dmx, obs_dyaw);
-                    self.mouse_pitch.measure(dmy, obs_dpitch);
-                }
-                if dmx == 0.0 && dmy == 0.0 {
-                    self.stick_yaw.measure(dsx, obs_dyaw);
-                    self.stick_pitch.measure(dsy, obs_dpitch);
-                }
-            }
-        }
+    fn predict(&mut self, view: &View, c: ConsumedInput, now: u64, delay: u64, reset: bool) -> Prediction {
+        let prev = self.prev_view.zip(self.prev_consumed);
         self.prev_view = Some(*view);
-        self.prev_consumed = Some(consumed);
-
-        let (live_mx, live_my) = if delay_ns > 0 {
-            self.live_mouse_at(now.saturating_sub(delay_ns))
+        self.prev_consumed = Some(c);
+        let Some((v, p)) = prev else { return Prediction::default() };
+        let (yaw, pitch, jump) = observed_camera_delta(&v, view);
+        let dt = c.frame_ns.saturating_sub(p.frame_ns);
+        if reset || !c.compatible(p) || dt == 0 || dt > 120_000_000
+            || yaw.hypot(pitch) > 0.61 || jump > 6.0 || (v.fov - view.fov).abs() > 0.12
+            || dot3(axis(&v, 1), axis(view, 1)) < 0.9
+        {
+            self.orbit = Orbit::default();
+            self.correction = [0.0; 2];
+            for a in [&mut self.mouse_yaw, &mut self.mouse_pitch, &mut self.stick_yaw, &mut self.stick_pitch] {
+                a.reset();
+            }
+            return Prediction::default();
+        }
+        let mouse = [(c.mouse_x - p.mouse_x) as f64, (c.mouse_y - p.mouse_y) as f64];
+        let stick = [(c.stick_x - p.stick_x) as f64 / STICK_SCALE, (c.stick_y - p.stick_y) as f64 / STICK_SCALE];
+        let observed = [yaw, pitch];
+        let error = [yaw - self.correction[0], pitch - self.correction[1]];
+        if stick == [0.0; 2] {
+            self.mouse_yaw.observe_mouse(mouse[0], yaw, c.scale[0], p.scale[0]);
+            self.mouse_pitch.observe_mouse(mouse[1], pitch, c.scale[1], p.scale[1]);
+        }
+        if mouse == [0.0; 2] {
+            self.stick_yaw.measure(stick[0], yaw);
+            self.stick_pitch.measure(stick[1], pitch);
+        }
+        let input_turn = mouse != [0.0; 2] || stick != [0.0; 2];
+        if !c.first && !c.vehicle {
+            self.orbit.observe(&v, view, input_turn);
+        }
+        // Prefer a newer validated viewport if the render thread has advanced.
+        // Its consumed watermark replaces the old one for the residual only.
+        let newer = self.latest.filter(|(n, b)| {
+            let (x, y, d) = observed_camera_delta(view, n);
+            delay == 0 && b.compatible(c) && b.frame_ns > c.frame_ns && b.frame_ns <= now
+                && b.frame_ns - c.frame_ns < 55_000_000 && (n.fov - view.fov).abs() < 0.015
+                && (b.mouse_x != c.mouse_x || b.mouse_y != c.mouse_y || b.stick_x != c.stick_x || b.stick_y != c.stick_y)
+                && x.hypot(y) < 0.15 && d < 0.6 && dot3(axis(n, 1), axis(view, 1)) > 0.99
+        });
+        let (base, b) = newer.unwrap_or((*view, c));
+        let (lx, ly, _) = observed_camera_delta(view, &base);
+        let (mx, my) = if delay == 0 { self.live_mouse } else { self.live_mouse_at(now.saturating_sub(delay), b) };
+        let remaining = [(mx - b.mouse_x) as f64, (my - b.mouse_y) as f64];
+        let mut pad = [(self.consumed.stick_x - b.stick_x) as f64 / STICK_SCALE,
+                       (self.consumed.stick_y - b.stick_y) as f64 / STICK_SCALE];
+        let elapsed = now.saturating_sub(self.stick_last_ts_ns);
+        if self.stick_last_ts_ns != 0 && elapsed < 50_000_000 {
+            let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
+            let seconds = elapsed.min(35_000_000) as f64 * 1e-9;
+            pad[0] += sx * seconds;
+            pad[1] += sy * seconds;
+        }
+        let use_mouse = remaining != [0.0; 2] || (pad == [0.0; 2]
+            && (mouse != [0.0; 2] || (stick == [0.0; 2] && b.mouse_ts >= b.stick_ts)));
+        let (axes, units, ts) = if use_mouse {
+            ([&self.mouse_yaw, &self.mouse_pitch], remaining, b.mouse_ts)
         } else {
-            (
-                LIVE_MOUSE_X.load(Ordering::Acquire),
-                LIVE_MOUSE_Y.load(Ordering::Acquire),
-            )
+            ([&self.stick_yaw, &self.stick_pitch], pad, b.stick_ts)
         };
-        let live_sx = LIVE_STICK_X.load(Ordering::Acquire);
-        let live_sy = LIVE_STICK_Y.load(Ordering::Acquire);
-
-        let rem_mx = (live_mx - consumed.mouse_x) as f64;
-        let rem_my = (live_my - consumed.mouse_y) as f64;
-        let mut rem_sx = (live_sx - consumed.stick_x) as f64 / STICK_SCALE;
-        let mut rem_sy = (live_sy - consumed.stick_y) as f64 / STICK_SCALE;
-        // Controller polls happen once per sim tick; if the stick is actively held,
-        // project the held deflection over the elapsed time since the last poll
-        // (capped to 35 ms) so Reflex 2 shaves render-pipeline latency on pad too.
-        if self.stick_last_ts_ns > 0 && now > self.stick_last_ts_ns {
-            let since_s = (now - self.stick_last_ts_ns) as f64 * 1e-9;
-            if since_s <= 0.05 {
-                let (csx, csy) = stick_curve(self.stick_rx, self.stick_ry);
-                let dt = since_s.min(0.035);
-                rem_sx += csx * dt;
-                rem_sy += csy * dt;
+        let mut raw = [lx, ly];
+        if ts > 0 && now.saturating_sub(ts) < 100_000_000 {
+            for i in 0..2 {
+                raw[i] += axes[i].weighted_scale() * units[i];
             }
         }
+        // Reduce the spatial budget at longer native frame intervals. Smooth
+        // changes to the correction, never the underlying rendered camera.
+        let seconds = dt as f64 * 1e-9;
+        let response = if c.first { 0.006 } else if c.vehicle { 0.022 } else { 0.013 };
+        let alpha = 1.0 - (-seconds / response).exp();
+        let time_gain = (0.0167 / seconds).clamp(0.45, 1.0);
+        self.budget += (time_gain - self.budget) * 0.2;
+        let profile = if c.first { 1.0 } else if c.vehicle { 0.36 } else { 0.68 };
+        let zoom = (view.fov as f64 / 0.95).clamp(0.45, 1.0);
+        let limit = (f32::from_bits(MAX_DEG_BITS.load(Ordering::Relaxed)) as f64).to_radians()
+            * profile * self.budget * zoom;
+        let goal = radial_clamp(raw, limit);
+        for i in 0..2 {
+            let old = self.correction[i];
+            let weight = if old * goal[i] < 0.0 || goal[i] == 0.0 { alpha.max(0.88) } else { alpha };
+            self.correction[i] += (goal[i] - old) * weight;
+        }
+        let mag = self.correction[0].hypot(self.correction[1]);
+        if mag > limit {
+            self.correction = self.correction.map(|x| x * limit / mag);
+        }
+        let trusted = newer.is_some() || [&self.mouse_yaw, &self.mouse_pitch, &self.stick_yaw, &self.stick_pitch]
+            .iter().any(|a| a.weighted_scale() != 0.0);
+        Prediction { turn: self.correction, radius: self.orbit.effective(), trusted,
+            age_ms: if ts == 0 { 0.0 } else { (now.saturating_sub(ts) as f64 * 1e-6).min(100.0) },
+            observed, error, raw, newer: newer.is_some() }
+    }
+}
 
-        let mut dyaw = 0.0;
-        let mut dpitch = 0.0;
-        if self.mouse_yaw.is_trusted() {
-            dyaw += self.mouse_yaw.per_unit() * rem_mx;
-        } else if self.stick_yaw.is_trusted() {
-            dyaw += self.stick_yaw.per_unit() * rem_sx;
+impl ConsumedInput {
+    fn compatible(self, other: Self) -> bool {
+        self.generation == other.generation && self.first == other.first && self.vehicle == other.vehicle
+    }
+}
+
+pub(crate) fn publish_view(view: Option<View>, c: ConsumedInput) {
+    let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+    tracker.latest = view.map(|v| (v, c));
+}
+
+#[derive(Default)]
+struct Prediction {
+    turn: [f64; 2],
+    radius: f64,
+    age_ms: f64,
+    trusted: bool,
+    observed: [f64; 2],
+    error: [f64; 2],
+    raw: [f64; 2],
+    newer: bool,
+}
+
+fn radial_clamp(turn: [f64; 2], limit: f64) -> [f64; 2] {
+    let mag = turn[0].hypot(turn[1]);
+    if !mag.is_finite() || mag < 1e-10 { return [0.0; 2]; }
+    turn.map(|x| x * soft_clamp(mag, limit) / mag)
+}
+
+fn axis(v: &View, row: usize) -> [f64; 3] {
+    std::array::from_fn(|i| v.to_world[row][i])
+}
+
+// For an orbit around a fixed pivot, position = pivot + radius * camera_back.
+// Reject poorly explained translation and inconsistent radius estimates.
+#[derive(Default)]
+struct Orbit {
+    radius: f64,
+    confidence: f64,
+}
+
+impl Orbit {
+    fn observe(&mut self, prev: &View, cur: &View, driven: bool) {
+        let back = std::array::from_fn(|i| cur.to_world[2][i] - prev.to_world[2][i]);
+        let moved = std::array::from_fn(|i| cur.to_world[3][i] - prev.to_world[3][i]);
+        let angle_sq = dot3(back, back);
+        if !driven || angle_sq < 0.003_f64.powi(2) {
+            if dot3(moved, moved) > 0.0004 { self.confidence *= 0.65; }
+            return;
         }
-        if self.mouse_pitch.is_trusted() {
-            dpitch += self.mouse_pitch.per_unit() * rem_my;
-        } else if self.stick_pitch.is_trusted() {
-            dpitch += self.stick_pitch.per_unit() * rem_sy;
+        let r = dot3(moved, back) / angle_sq;
+        let residual = std::array::from_fn(|i| moved[i] - r * back[i]);
+        if !(0.45..=6.0).contains(&r) || dot3(residual, residual) > 0.12 * dot3(moved, moved) {
+            self.confidence *= 0.55;
+        } else if self.confidence < 0.05 {
+            self.radius = r;
+            self.confidence = 0.1;
+        } else if (r - self.radius).abs() > 0.35 * self.radius {
+            self.confidence *= 0.5;
+        } else {
+            self.radius += (r - self.radius) * 0.18;
+            self.confidence = (self.confidence + 0.14).min(1.0);
         }
-        let trusted = self.mouse_yaw.is_trusted()
-            || self.mouse_pitch.is_trusted()
-            || self.stick_yaw.is_trusted()
-            || self.stick_pitch.is_trusted();
-        (continuous, dyaw, dpitch, trusted)
+    }
+
+    fn effective(&self) -> f64 {
+        self.radius * ((self.confidence - 0.25) / 0.75).clamp(0.0, 1.0)
     }
 }
 
@@ -650,9 +741,7 @@ impl LazyPose {
     fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, PoseTracker>> {
         self.get().lock()
     }
-    fn try_lock(&self) -> std::sync::TryLockResult<std::sync::MutexGuard<'_, PoseTracker>> {
-        self.get().try_lock()
-    }
+
 }
 
 // ============================================================================
@@ -713,26 +802,14 @@ pub(crate) fn soft_clamp(x: f64, limit: f64) -> f64 {
     }
 }
 
-#[inline]
-fn world_up_from(up: [f64; 3]) -> [f64; 3] {
-    if up[2].abs() >= up[1].abs() {
-        [0.0, 0.0, if up[2] >= 0.0 { 1.0 } else { -1.0 }]
-    } else {
-        [0.0, if up[1] >= 0.0 { 1.0 } else { -1.0 }, 0.0]
-    }
-}
-
-/// Extracts `(yaw_right_rad, pitch_up_rad, position_delta_m)` between two views.
+/// Yaw around world Z and pitch from elevation, matching orbit_view.
 pub(crate) fn observed_camera_delta(prev: &View, cur: &View) -> (f64, f64, f64) {
     let f_prev = [-prev.to_world[2][0], -prev.to_world[2][1], -prev.to_world[2][2]];
-    let r_prev = [prev.to_world[0][0], prev.to_world[0][1], prev.to_world[0][2]];
-    let u_prev = [prev.to_world[1][0], prev.to_world[1][1], prev.to_world[1][2]];
-    let f_cur = [-cur.to_world[2][0], -cur.to_world[2][1], -cur.to_world[2][2]];
-    let fwd = dot3(f_cur, f_prev).clamp(-1.0, 1.0);
-    let right = dot3(f_cur, r_prev);
-    let up = dot3(f_cur, u_prev);
-    let dyaw = right.atan2(fwd.max(1e-6));
-    let dpitch = up.atan2((fwd * fwd + right * right).sqrt().max(1e-6));
+    let f_cur = axis(cur, 2).map(|x| -x);
+    let dyaw = (f_prev[1] * f_cur[0] - f_prev[0] * f_cur[1])
+        .atan2(f_prev[0] * f_cur[0] + f_prev[1] * f_cur[1]);
+    let elevation = |f: [f64; 3]| f[2].atan2(f[0].hypot(f[1]));
+    let dpitch = elevation(f_cur) - elevation(f_prev);
     let dx = cur.to_world[3][0] - prev.to_world[3][0];
     let dy = cur.to_world[3][1] - prev.to_world[3][1];
     let dz = cur.to_world[3][2] - prev.to_world[3][2];
@@ -740,27 +817,37 @@ pub(crate) fn observed_camera_delta(prev: &View, cur: &View) -> (f64, f64, f64) 
 }
 
 /// Builds a target [`View`] rotated from `rendered` by `(yaw_right_rad, pitch_up_rad)`.
-pub(crate) fn build_target_view(rendered: &View, yaw_right_rad: f64, pitch_up_rad: f64) -> View {
+#[cfg(test)]
+fn build_target_view(rendered: &View, yaw: f64, pitch: f64) -> View {
+    orbit_view(rendered, yaw, pitch, 0.0)
+}
+
+fn orbit_view(rendered: &View, yaw_right_rad: f64, pitch_up_rad: f64, radius: f64) -> View {
     let right0 = [rendered.to_world[0][0], rendered.to_world[0][1], rendered.to_world[0][2]];
-    let up0 = [rendered.to_world[1][0], rendered.to_world[1][1], rendered.to_world[1][2]];
     let back0 = [rendered.to_world[2][0], rendered.to_world[2][1], rendered.to_world[2][2]];
     let fwd0 = [-back0[0], -back0[1], -back0[2]];
     let pos0 = [rendered.to_world[3][0], rendered.to_world[3][1], rendered.to_world[3][2]];
 
-    let w_up = world_up_from(up0);
+    let w_up = [0.0, 0.0, 1.0]; // Z-up even at steep pitch.
     let yaw_angle = -yaw_right_rad;
     let right1 = norm3(rotate_axis(right0, w_up, yaw_angle));
     let fwd1 = norm3(rotate_axis(fwd0, w_up, yaw_angle));
 
     let cur_pitch = dot3(fwd1, w_up).clamp(-1.0, 1.0).asin();
     const MAX_PITCH: f64 = 1.48;
-    let clamped_dp = (cur_pitch + pitch_up_rad).clamp(-MAX_PITCH, MAX_PITCH) - cur_pitch;
+    let bound = MAX_PITCH.max(cur_pitch.abs());
+    let clamped_dp = (cur_pitch + pitch_up_rad).clamp(-bound, bound) - cur_pitch;
 
     let fwd2 = norm3(rotate_axis(fwd1, right1, clamped_dp));
     let up2 = norm3(cross3(right1, fwd2));
     let right2 = norm3(cross3(fwd2, up2));
     let back2 = [-fwd2[0], -fwd2[1], -fwd2[2]];
 
+    // Keep the inferred pivot stationary. Bound translation at 5 cm even
+    // if a noisy radius estimate coincides with a fast turn.
+    let shift = std::array::from_fn(|i| radius * (back2[i] - back0[i]));
+    let gain = 0.05 / dot3(shift, shift).sqrt().max(0.05);
+    let pos0 = std::array::from_fn(|i| pos0[i] + gain * shift[i]);
     let to_world = [
         [right2[0], right2[1], right2[2], 0.0],
         [up2[0], up2[1], up2[2], 0.0],
@@ -1352,30 +1439,25 @@ pub(crate) fn record_warp(
     let delay_ns =
         (f32::from_bits(INPUT_DELAY_MS_BITS.load(Ordering::Relaxed)) as f64 * 1_000_000.0) as u64;
 
-    let (continuous, raw_dyaw, raw_dpitch, trusted) = {
+    let c = inputs.consumed;
+    let pred = {
         let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
-        tracker.observe_and_compute_warp(&inputs.view, inputs.consumed, now, delay_ns, inputs.reset)
+        let reset = inputs.reset || look_locked() || c.generation != GENERATION.load(Ordering::Acquire)
+            || c.first != FIRST_PERSON.load(Ordering::Relaxed) || c.vehicle != VEHICLE.load(Ordering::Relaxed);
+        tracker.predict(&inputs.view, c, now, delay_ns, reset)
     };
-    TRUSTED_NOW.store(trusted, Ordering::Relaxed);
-
-    let locked = look_locked();
-    let max_deg = f32::from_bits(MAX_DEG_BITS.load(Ordering::Relaxed)) as f64;
-    let max_rad = max_deg.to_radians();
-
-    let (dyaw, dpitch) = if locked || !continuous || !trusted {
-        (0.0, 0.0)
-    } else {
-        (soft_clamp(raw_dyaw, max_rad), soft_clamp(raw_dpitch, max_rad))
-    };
-    let turn_deg = (dyaw * dyaw + dpitch * dpitch).sqrt().to_degrees();
-
-    let saved_ms = if inputs.consumed.ts_ns > 0 && now > inputs.consumed.ts_ns {
-        ((now - inputs.consumed.ts_ns) as f64 * 1e-6).min(100.0)
-    } else {
-        0.0
-    };
-    LAST_SAVED_MS_X10.store((saved_ms * 10.0).round() as u32, Ordering::Relaxed);
+    TRUSTED_NOW.store(pred.trusted, Ordering::Relaxed);
+    let [dyaw, dpitch] = pred.turn;
+    let turn_deg = dyaw.hypot(dpitch).to_degrees();
+    let age_ms = pred.age_ms;
+    LAST_AGE_MS_X10.store((age_ms * 10.0).round() as u32, Ordering::Relaxed);
     LAST_WARP_DEG_X100.store((turn_deg * 100.0).round() as u32, Ordering::Relaxed);
+    if TRACE.load(Ordering::Relaxed) {
+        tracing::info!(frame_ns = c.frame_ns, mouse_ns = c.mouse_ts, pad_ns = c.stick_ts,
+            first = c.first, vehicle = c.vehicle, observed = ?pred.observed, raw = ?pred.raw,
+            applied = ?pred.turn, next_frame_residual = ?pred.error, radius = pred.radius,
+            newer = pred.newer, age_ms, "frame warp: camera trace (radians)");
+    }
 
     if turn_deg < 0.02 {
         return None;
@@ -1394,7 +1476,7 @@ pub(crate) fn record_warp(
     }
     let output = eng.output.as_ref()?.clone();
 
-    let target_view = build_target_view(&inputs.view, dyaw, dpitch);
+    let target_view = orbit_view(&inputs.view, dyaw, dpitch, pred.radius);
 
     eng.frame_counter = eng.frame_counter.wrapping_add(1);
     if eng.timer.is_none() {
@@ -1479,7 +1561,7 @@ pub(crate) fn record_warp(
         eng.last_log = Some(Instant::now());
         tracing::info!(
             gpu_us = LAST_GPU_US.load(Ordering::Relaxed),
-            saved_ms = format_args!("{saved_ms:.1}"),
+            age_ms = format_args!("{age_ms:.1}"),
             warp_deg = format_args!("{turn_deg:.2}"),
             warped,
             first_person = FIRST_PERSON.load(Ordering::Relaxed),
@@ -1557,7 +1639,7 @@ mod tests {
         assert!((cal.per_unit() - true_scale).abs() < 1e-6);
 
         // Sudden unpredicted camera jump (cutscene / smoothing mismatch) cuts trust.
-        for _ in 0..3 {
+        for _ in 0..5 {
             cal.measure(20.0, 20.0 * true_scale * 2.5);
         }
         assert!(!cal.is_trusted());
@@ -1571,6 +1653,86 @@ mod tests {
         assert!((dyaw - 0.03).abs() < 1e-5, "dyaw={dyaw}");
         assert!((dpitch - 0.015).abs() < 1e-5, "dpitch={dpitch}");
         assert!(pos_jump < 1e-9);
+    }
+
+    #[test]
+    fn diagonal_turn_respects_radial_limit() {
+        let limit = 1.9_f64.to_radians();
+        let [x, y] = radial_clamp([0.2, -0.1], limit);
+        assert!(x.hypot(y) < limit && x.hypot(y) > 0.95 * limit);
+        assert!((x + 2.0 * y).abs() < 1e-10);
+        assert_eq!(radial_clamp([f64::NAN, 0.0], limit), [0.0; 2]);
+    }
+
+    #[test]
+    fn orbit_preserves_pivot_and_rejects_unrelated_translation() {
+        let mut v = test_view([15.0, 10.0, 2.0], 0.0, 0.0);
+        let mut orbit = Orbit::default();
+        for _ in 0..12 {
+            let next = orbit_view(&v, 0.01, 0.003, 3.0);
+            for i in 0..3 {
+                let pivot = |v: &View| v.to_world[3][i] - 3.0 * v.to_world[2][i];
+                assert!((pivot(&v) - pivot(&next)).abs() < 1e-9);
+                assert!((dot3(axis(&next, 3), axis(&next, i)) + next.from_world[3][i]).abs() < 1e-9);
+            }
+            orbit.observe(&v, &next, true);
+            v = next;
+        }
+        assert!((orbit.effective() - 3.0).abs() < 1e-8);
+        let mut bad = orbit_view(&v, 0.01, 0.0, 0.0);
+        bad.to_world[3][2] += 0.5;
+        for _ in 0..3 { orbit.observe(&v, &bad, true); }
+        assert_eq!(orbit.effective(), 0.0);
+        let far = orbit_view(&v, 0.2, 0.1, 5.5);
+        assert!(observed_camera_delta(&v, &far).2 <= 0.050001);
+    }
+
+    #[test]
+    fn steep_pitch_and_yaw_wrap_use_world_z() {
+        let v = test_view([0.0; 3], 3.13, -1.16);
+        let next = build_target_view(&v, 0.04, -0.01);
+        let (yaw, pitch, _) = observed_camera_delta(&v, &next);
+        assert!((yaw - 0.04).abs() < 1e-8 && (pitch + 0.01).abs() < 1e-8);
+    }
+
+    #[test]
+    fn delayed_input_never_rewinds_past_the_consumed_packet() {
+        let mut t = PoseTracker::new();
+        t.push_mouse(10, 3, 5);
+        t.consume_mouse(11);
+        let base = t.consumed;
+        t.push_mouse(12, 10, 20);
+        t.push_mouse(13, 20, 30);
+        assert_eq!(t.live_mouse_at(5, base), (3, 5));
+        assert_eq!(t.live_mouse_at(12, base), (10, 20));
+        assert_eq!(t.live_mouse_at(14, base), (20, 30));
+        assert_eq!((t.consumed.mouse_x, t.consumed.mouse_y), (3, 5));
+    }
+
+    #[test]
+    fn newer_view_consumes_its_input_once_and_cuts_clear_prediction() {
+        let mut tracker = PoseTracker::new();
+        let v = test_view([0.0; 3], 0.0, 0.0);
+        let c = ConsumedInput { first: true, frame_ns: 10_000_000, mouse_ts: 9_000_000,
+            scale: [0.001, -0.001], ..Default::default() };
+        tracker.predict(&v, c, c.frame_ns, 0, false);
+        let c2 = ConsumedInput { frame_ns: 30_000_000, mouse_ts: 29_000_000, mouse_x: 10, ..c };
+        let c3 = ConsumedInput { frame_ns: 50_000_000, mouse_ts: 49_000_000, mouse_x: 20, ..c };
+        tracker.latest = Some((build_target_view(&v, 0.02, 0.0), c3));
+        tracker.push_mouse(48_000_000, 20, 0);
+        let pred = tracker.predict(&build_target_view(&v, 0.01, 0.0), c2, 51_000_000, 0, false);
+        assert!(pred.newer && (pred.raw[0] - 0.01).abs() < 1e-8);
+        assert!(pred.turn[0] > 0.0 && pred.radius == 0.0);
+        assert_eq!(tracker.predict(&v, c3, 52_000_000, 0, true).turn, [0.0; 2]);
+    }
+
+    #[test]
+    fn confidence_and_zoom_recalibrate_without_an_on_off_threshold() {
+        let mut a = AxisCalibrator::new(6.0, 4000.0, 2e-5);
+        a.observe_mouse(10.0, 0.01, 0.001, 0.0);
+        assert!(a.weighted_scale() > 0.0 && a.weighted_scale() < 0.001);
+        a.observe_mouse(10.0, -0.005, -0.0005, 0.001);
+        assert!(a.weighted_scale() < 0.0 && a.weighted_scale() > -0.0005);
     }
 
     #[test]

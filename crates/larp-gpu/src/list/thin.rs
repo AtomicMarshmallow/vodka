@@ -686,10 +686,31 @@ fn threads() -> usize {
 
 fn start() {
     let n = threads();
+    let boost_prio = !matches!(
+        std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
+        Some("0" | "normal" | "off" | "NORMAL" | "OFF")
+    );
+    let fast_cores = matches!(
+        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
+        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
+    );
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
+            if fast_cores {
+                crate::host::frame_thread();
+            }
+            if boost_prio {
+                crate::host::disable_thread_power_throttling();
+                // SAFETY: plain call on our own translator thread.
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+            }
             loop {
                 let recording = {
                     let mut ready = held(&READY);
@@ -707,7 +728,12 @@ fn start() {
             tracing::warn!(error = %e, "deferred lists: a thread less to translate them");
         }
     }
-    tracing::info!(threads = n, "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)");
+    tracing::info!(
+        threads = n,
+        priority = if boost_prio { "above_normal" } else { "normal" },
+        cores = if fast_cores { "fast" } else { "all" },
+        "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
+    );
 }
 
 /// The front of a title list whose calls are written down.
@@ -766,6 +792,7 @@ pub(crate) fn submitted_as(this: This) -> This {
 /// and lets the submitting thread steal & translate any queued recording in
 /// the batch before ever sleeping on a condvar.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    let thin_t0 = std::time::Instant::now();
     let mut out = Vec::with_capacity(lists.len());
     let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
@@ -860,6 +887,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
         }
     }
+    crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, thin_t0.elapsed().as_micros() as u64);
     final_out
 }
 

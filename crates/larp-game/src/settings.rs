@@ -271,6 +271,12 @@ pub struct Setting {
 }
 
 impl Setting {
+    /// Parsed and preserved in settings.ini, never listed by either settings UI.
+    pub const fn ini_only(&self) -> bool {
+        matches!(self.target, Target::FrameWarp)
+    }
+
+
     /// Whether the option is given at the launch alone, by its environment
     /// variable: the output size, which the launcher passes through
     /// `LARP_RESOLUTION` instead of writing into `settings.ini`.
@@ -517,7 +523,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::FrameWarp,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
-        env: Some("LARP_FRAME_WARP"),
+        env: None,
     },
     Setting {
         key: "texture_detail",

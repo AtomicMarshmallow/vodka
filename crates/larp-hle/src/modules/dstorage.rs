@@ -527,12 +527,16 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let ecores = crate::modules::placement::background_ecores_count();
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|n| n.trim().parse::<usize>().ok())
             .map_or_else(
-                || dstorage_workers_for(total_ram_gib(), parallelism),
+                || {
+                    let base = dstorage_workers_for(total_ram_gib(), parallelism);
+                    if ecores >= 4 { base.min(ecores) } else { base }
+                },
                 |n| n.clamp(1, 64),
             );
         let started = (0..workers)
@@ -577,6 +581,7 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
     // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),

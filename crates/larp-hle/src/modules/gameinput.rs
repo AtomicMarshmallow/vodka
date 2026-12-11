@@ -470,6 +470,9 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
         (PadState::default(), Vec::new())
     } else {
         if !holding {
+            if larp_gpu::framewarp::active() {
+                larp_gpu::framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
+            }
             larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
         }
         (pad, keys)

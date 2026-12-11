@@ -1732,7 +1732,9 @@ fn writers_done(generation: usize) {
         }
     }
     if let Some(since) = since {
-        waited_long(since.elapsed());
+        let elapsed = since.elapsed();
+        crate::host::note_hitch_us(crate::host::HITCH_HEAPFEED, elapsed.as_micros() as u64);
+        waited_long(elapsed);
     }
 }
 

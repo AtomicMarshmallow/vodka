@@ -140,6 +140,37 @@ fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
     }
 }
 
+// Tequila's optional broader retention, with the same physical and commit
+// safeguards as normal preloading. Quad variants are substantially more
+// expensive, so only the explicit "all" mode includes them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retention { Default, Base, All }
+
+fn retention(raw: &str) -> Retention {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "base" => Retention::Base,
+        "all" | "1" | "on" => Retention::All,
+        _ => Retention::Default,
+    }
+}
+
+fn extra_retention(variant: bool) -> bool {
+    static MODE: OnceLock<Retention> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| retention(&std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").unwrap_or_default()));
+    if mode == Retention::Default || (variant && mode != Retention::All) {
+        return false;
+    }
+    static EXHAUSTED: AtomicBool = AtomicBool::new(false);
+    if EXHAUSTED.load(Ordering::Relaxed) { return false; }
+    if !avail_memory_headroom().is_some_and(|(commit, physical)| commit.min(physical) >= PRELOAD_UNSEEN_FLOOR_BYTES) {
+        if !EXHAUSTED.swap(true, Ordering::Relaxed) {
+            tracing::info!("pipelines: stopped extra graphics retention at the 4 GiB memory floor");
+        }
+        return false;
+    }
+    true
+}
+
 static PRELOAD_RAM_CHECKS: AtomicU64 = AtomicU64::new(0);
 static PRELOAD_UNSEEN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
 static PRELOAD_DRAWN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
@@ -284,7 +315,8 @@ impl Pending {
             return false;
         }
         let tier = self.preload_tier();
-        tier != TIER_NONE && preload_allowed_for(tier)
+        (tier != TIER_NONE && preload_allowed_for(tier))
+            || (self.asked.load(Ordering::Relaxed) == u64::MAX && extra_retention(self.base.is_some()))
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -853,6 +885,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
     if waited >= Duration::from_millis(50) {
         let kind = if p.computes() {
             "compute"
@@ -1407,7 +1440,9 @@ fn progress() {
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
-    let hide_banner = hide_pipeline_banner();
+    let banner = std::env::var("LARP_PIPELINE_BANNER").unwrap_or_default().trim().to_ascii_lowercase();
+    let hide_banner = hide_pipeline_banner() || matches!(banner.as_str(), "off" | "0");
+    let startup_only = banner == "startup";
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1446,9 +1481,12 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if !hide_banner && (hold || of >= SHOWN_FROM) && shown != Some((made, of)) {
+            let visible = !hide_banner && (hold || (!startup_only && of >= SHOWN_FROM));
+            if visible && shown != Some((made, of)) {
                 shown = Some((made, of));
                 crate::overlay::show_at_top(progress_panel(made, of));
+            } else if !visible && shown.take().is_some() {
+                crate::overlay::hide_top();
             }
         }
     });
@@ -1840,10 +1878,13 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let (workers, while_held) = match asked {
+    let (steady, while_held) = match asked {
         Some(n) => (n, n),
         None => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
     };
+    let workers = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
+        .ok().and_then(|n| n.trim().parse::<usize>().ok())
+        .map_or(steady, |n| n.clamp(1, while_held.max(1)));
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }
@@ -1933,30 +1974,6 @@ pub(super) fn bulk_building() -> bool {
     HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed)
 }
 
-/// Opts a pipeline compile worker out of Windows 11 EcoQoS thread power
-/// throttling so unfocused/Alt-Tabbed pipeline builds keep full CPU clocks.
-fn disable_worker_power_throttling() {
-    // SAFETY: plain call on our own thread; `state` outlives the call.
-    unsafe {
-        use windows::Win32::System::Threading::{
-            GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
-            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
-            ThreadPowerThrottling,
-        };
-        let state = THREAD_POWER_THROTTLING_STATE {
-            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-            StateMask: 0,
-        };
-        let _ = SetThreadInformation(
-            GetCurrentThread(),
-            ThreadPowerThrottling,
-            (&raw const state).cast(),
-            size_of_val(&state) as u32,
-        );
-    }
-}
-
 /// Keeps a pipeline worker (or a blob writer, `super::blobs`) at
 /// `THREAD_PRIORITY_NORMAL` during bulk startup /
 /// loading builds (`bulk == true`) and `THREAD_PRIORITY_BELOW_NORMAL` during
@@ -1975,6 +1992,7 @@ pub(super) fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) 
         let prio = if bulk { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
         let _ = SetThreadPriority(GetCurrentThread(), prio);
     }
+    crate::host::background_thread(!bulk);
 }
 
 /// Opt-in driver shader compiler thread throttling (`LARP_THROTTLE_NV_COMPILER=1`).
@@ -2199,7 +2217,7 @@ fn workers() -> bool {
             let spawned = std::thread::Builder::new()
                 .name(format!("larp-pipelines-{i}"))
                 .spawn(move || {
-                    disable_worker_power_throttling();
+                    crate::host::disable_thread_power_throttling();
                     // Its blobs wait for room in the writers' queue; a
                     // title thread's do not (`super::blobs::queue`).
                     super::blobs::waits_for_room();
@@ -2294,6 +2312,15 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn broad_graphics_retention_requires_an_explicit_request() {
+        for raw in ["", "auto", "off", "0", "unknown"] {
+            assert!(retention(raw) == Retention::Default);
+        }
+        assert!(retention(" BASE ") == Retention::Base);
+        assert!(retention("all") == Retention::All);
+    }
 
     #[test]
     fn offline_compile_slots_follow_the_bulk_throttle() {
