@@ -101,11 +101,39 @@ pub(crate) enum Kind {
 /// How many [`Kind`]s there are.
 const KINDS: usize = 5;
 
-/// The size of a new heap of `kind`.
+/// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
+/// heap goes back only when every piece of it is free, and the buffers a
+/// frame makes come and go a few megabytes at a time: half the size lets a
+/// heap empty sooner, and the spare kept empty is half as large.
+/// (LarpCity PR #5691.)
+const SMALL_CARD_HEAP: u64 = 64 << 20;
+const SMALL_CARD: u64 = 10 << 30;
+
+/// The heap size for a card of `dedicated` bytes of its own memory (0:
+/// unknown).
+/// (LarpCity PR #5691.)
+fn heap_size_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_HEAP } else { HEAP }
+}
+
+/// The heaps' size for the run, by the adapter's memory at the first heap.
+/// (LarpCity PR #5691.)
+fn heap_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&size) = SIZE.get() {
+        return size;
+    }
+    // Before the host is made the default, not kept: each heap keeps its own size.
+    let Some(host) = crate::host::host() else { return HEAP };
+    *SIZE.get_or_init(|| heap_size_for(host.adapter_memory()))
+}
+
+/// The size of a new heap of `kind`: [`FIXED_TILE_HEAP`] for tiles that
+/// never move, else [`heap_size`] (smaller on a card under [`SMALL_CARD`]).
 fn heap_size_of(kind: Kind) -> u64 {
     match kind {
         Kind::CardTilesFixed => FIXED_TILE_HEAP,
-        _ => HEAP,
+        _ => heap_size(),
     }
 }
 
@@ -354,7 +382,9 @@ mod tests {
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
         assert_eq!(Kind::CardTilesFixed as usize, KINDS - 1);
         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
-        assert_eq!(heap_size_of(Kind::Card), HEAP);
+        assert_eq!(heap_size_of(Kind::Card), heap_size());
+        // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
+        assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP);
         // The fixed chunks (a structure's 64 KiB tile, the positions' pool's 1 MiB) fit,
         // several of the largest to a heap.
         assert!(FIXED_TILE_HEAP < HEAP && FIXED_TILE_HEAP.is_multiple_of(STEP));
@@ -366,6 +396,16 @@ mod tests {
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 4 << 20), Kind::Card);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 8 << 20), Kind::Card);
         assert_eq!(fixed_kind(Kind::Upload, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::Upload);
+    }
+
+    #[test]
+    fn small_cards_get_smaller_buffer_heaps_that_still_hold_the_largest_buffer() {
+        // (LarpCity PR #5691.)
+        assert_eq!(heap_size_for(6 << 30), SMALL_CARD_HEAP);
+        assert_eq!(heap_size_for(12 << 30), HEAP);
+        assert_eq!(heap_size_for(0), HEAP);
+        assert!(SMALL_CARD_HEAP >= 2 * MOST);
+        assert_eq!(SMALL_CARD_HEAP % STEP, 0);
     }
 }
 
