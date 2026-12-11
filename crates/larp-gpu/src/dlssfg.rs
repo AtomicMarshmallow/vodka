@@ -513,6 +513,7 @@ struct Inputs {
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+    consumed: crate::framewarp::ConsumedInput,
 }
 
 /// A slot with no references outside the pool is safe to write again.
@@ -685,6 +686,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        consumed: crate::framewarp::snapshot_consumed(),
     };
     pending_input(title_list, Some(inputs));
 }
@@ -763,12 +765,7 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
     })
 }
 
-/// Whether DLSS or FSR frame generation is currently running.
-pub(crate) fn is_running() -> bool {
-    running().is_some()
-}
-
-/// Takes the submitted upscaler depth + camera inputs for native Frame Warp
+/// Takes the submitted upscaler depth + camera inputs for Reflex 2 Frame Warp
 /// when frame generation is not consuming them.
 pub(crate) fn take_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> {
     let i = held(&SUBMITTED).take()?;
@@ -779,6 +776,7 @@ pub(crate) fn take_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> 
         depth_inverted: i.depth_inverted,
         reset: i.reset,
         view,
+        consumed: i.consumed,
     })
 }
 
@@ -1806,13 +1804,13 @@ fn streamline_frame(
                             depth_inverted: inputs.depth_inverted,
                             reset: inputs.reset,
                             view,
+                            consumed: inputs.consumed,
                         };
                         crate::framewarp::record_warp(
                             host,
                             list,
                             &shown.texture,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
-                            None,
                             window,
                             format,
                             &fw_in,

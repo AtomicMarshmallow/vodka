@@ -14663,14 +14663,12 @@ impl Host {
             // HUD/UI unwarped on top.
             let sl_warped = crate::dlssfg::take_streamline_warped();
             let direct_warped = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
-                let ui_first = over.first().map(|plane| (&plane.0.texture, plane.1));
                 crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
                     let res = crate::framewarp::record_warp(
                         self,
                         list,
                         texture,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        ui_first,
                         size,
                         format,
                         &fw_in,
@@ -14780,81 +14778,6 @@ impl Host {
     pub(crate) fn graphics_timestamp_frequency(&self) -> Option<u64> {
         // SAFETY: live graphics command queue.
         unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency().ok() }.filter(|&f| f > 0)
-    }
-
-    /// Opportunistic non-blocking Asynchronous Reprojection present on the same
-    /// swap chain (`Mode::AsyncReprojection`, FG off). Uses `try_lock()` on
-    /// `self.presenter` so it never delays a real title frame, and never touches
-    /// Reflex frame markers or native FPS meters.
-    pub(crate) fn try_present_async_reprojected(
-        &self,
-        snap: &mut crate::framewarp::AsyncSnapshot,
-        live_yaw: f64,
-        live_pitch: f64,
-    ) -> Option<u64> {
-        let Ok(mut presenter) = self.presenter.try_lock() else {
-            return None;
-        };
-        let p = presenter.as_mut()?;
-        if [p.width, p.height] != snap.out_size || p.format != snap.color_fmt {
-            return None;
-        }
-        // SAFETY: serialized with `present()` / `ResizeBuffers()` via `self.presenter`.
-        unsafe {
-            let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
-                return None;
-            };
-            let finished = FINISHED.load(Ordering::Acquire);
-            let slot = p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
-                let list = self.new_list().ok()?;
-                list.close();
-                p.ahead.push((list, 0));
-                Some(p.ahead.len() - 1)
-            })?;
-            let copy = &p.ahead[slot].0;
-            copy.reset();
-            copy.note_gpu_work();
-            let list = &copy.list;
-            let Some(warped) = crate::framewarp::record_async_warp(self, list, snap, live_yaw, live_pitch) else {
-                copy.close();
-                return None;
-            };
-            let mut state = D3D12_RESOURCE_STATE_PRESENT;
-            let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
-                list.ResourceBarrier(&[transition(&back, *state, next)]);
-                *state = next;
-            };
-            to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-            list.CopyResource(&back, &warped);
-            copy.hold(Box::new(warped));
-            copy.hold(Box::new((snap.hudless.clone(), snap.depth.clone())));
-            if let Some((ref ui_tex, ui_fmt)) = snap.ui_plane {
-                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                crate::planes::record(self, list, &back, snap.out_size, snap.color_fmt, ui_tex, ui_fmt, true);
-                copy.hold(Box::new(ui_tex.clone()));
-            }
-            let overlay = if crate::overlay::shown() {
-                if state != D3D12_RESOURCE_STATE_COPY_DEST {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                }
-                crate::overlay::record(self, list, &back, snap.color_fmt, snap.out_size[0], snap.out_size[1])
-            } else {
-                None
-            };
-            if state != D3D12_RESOURCE_STATE_PRESENT {
-                list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
-            }
-            copy.close();
-            let flown = self.execute_own(copy);
-            p.ahead[slot].1 = flown;
-            if let Some(panel) = overlay {
-                retire(panel);
-            }
-            let flags = present_flags();
-            let _ = p.swap_chain.Present(0, flags);
-            Some(flown)
-        }
     }
 
     fn presenter(
