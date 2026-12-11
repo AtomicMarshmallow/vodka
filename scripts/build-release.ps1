@@ -23,6 +23,7 @@ Packages a checkout with uncommitted changes to tracked files (test builds only)
 param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [switch]$SkipBuild,
+    [switch]$SkipInstaller,
     [switch]$AllowDirty,
     [switch]$Help
 )
@@ -57,6 +58,25 @@ function Find-Dxc {
         Select-Object -First 1
     if ($command) { return $command.Source }
     throw 'DXC could not be found. Install the Windows or Vulkan SDK, or set DXC to dxc.exe.'
+}
+
+function Find-Makensis {
+    if ($env:MAKENSIS) {
+        $command = Get-Command -Name $env:MAKENSIS -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if (-not $command) { throw "MAKENSIS points to '$env:MAKENSIS', which could not be found." }
+        return $command.Source
+    }
+    $command = Get-Command -Name makensis.exe -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($command) { return $command.Source }
+    foreach ($candidate in @(
+        (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
+        (Join-Path $env:ProgramFiles 'NSIS\makensis.exe')
+    )) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+    }
+    throw 'NSIS makensis.exe could not be found. Install NSIS, set MAKENSIS, or pass -SkipInstaller.'
 }
 
 # The build IDs (`VODKA-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;`) found in an executable's bytes.
@@ -235,11 +255,13 @@ $shaderFiles = foreach ($source in $sources) {
 
 $package = 'vodka-win64'
 $zipName = "$package.zip"
+$setupName = 'VODKA-Setup.exe'
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package
 $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part')
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
+$makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
 
 $rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
@@ -328,8 +350,26 @@ try {
     }
 
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+    $sumLines = New-Object System.Collections.Generic.List[string]
+    $sumLines.Add("$hash  $zipName")
+
+    $setup = $null
+    if ($makensis) {
+        $nsi = Join-Path $PSScriptRoot 'vodka-setup.nsi'
+        $icon = Join-Path $launcherDir 'src-tauri\icons\icon.ico'
+        $setup = Join-Path $stage $setupName
+        Invoke-Build $repo @{} {
+            & $makensis /V2 "/DVERSION=$version" "/DPAYLOAD=$payload" "/DICON=$icon" "/DOUTFILE=$setup" $nsi
+        }
+        if (-not (Test-Path -LiteralPath $setup -PathType Leaf) -or (Get-Item -LiteralPath $setup).Length -lt 1MB) {
+            throw "NSIS installer '$setup' is missing or unexpectedly small."
+        }
+        $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
+        $sumLines.Add("$setupHash  $setupName")
+    }
+
     $sums = Join-Path $stage 'SHA256SUMS.txt'
-    Set-Content -LiteralPath $sums -Value "$hash  $zipName" -Encoding ascii
+    Set-Content -LiteralPath $sums -Value $sumLines -Encoding ascii
 
     if (Test-Path -LiteralPath $release) { [IO.Directory]::Move($release, $backup) }
     try {
@@ -339,6 +379,9 @@ try {
         throw
     }
     Move-Item -LiteralPath $zip -Destination (Join-Path $dist $zipName) -Force
+    if ($setup) {
+        Move-Item -LiteralPath $setup -Destination (Join-Path $dist $setupName) -Force
+    }
     Move-Item -LiteralPath $sums -Destination (Join-Path $dist 'SHA256SUMS.txt') -Force
 } finally {
     $preserveBackup = (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $release)
@@ -352,4 +395,5 @@ try {
     }
 }
 
-Write-Host "Wrote $(Join-Path $dist $zipName) and SHA256SUMS.txt: v$version, build $buildId ($(@($shaderFiles).Count) shader files)."
+$installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
+Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($(@($shaderFiles).Count) shader files)."
