@@ -2091,15 +2091,24 @@ enum Wave {
 // shortcut: `v_readfirstlane` of a value that differs between lanes is taken as it is (this
 // host wave's first lane), and a guarded write of a plain value over a wave-dependent one is
 // the only mix of old and new lanes that is looked at.
-pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'static str)> {
+pub(super) fn wave_local(
+    p: &Program,
+    st: &Structured,
+    native: &crate::native::NativeProgram,
+) -> Result<(), (usize, &'static str)> {
+    wave_local_with(p, st, own_barriers_lds(p, st, native).is_some())
+}
+
+fn wave_local_with(p: &Program, st: &Structured, lds_counter: bool) -> Result<(), (usize, &'static str)> {
     use super::wave::{Op, Shape};
     const FIRST: Why = "a wave's first-lane number used as data";
     const TOTAL: Why = "a count or sum over the wave used as data";
     const PREFIX: Why = "a count or sum over the lanes below used without a reserved base";
     const MIXED: Why = "a value that depends on the wave on some paths only";
     const EFFECT: Why = "a write by the wave's first lane other than its reservation";
-    // by hash ([`super::by_hash::OWN_BARRIERS`]): the reservation may be on a counter in LDS
-    let lds_counter = super::by_hash::current_lowering().own_barriers.is_some();
+    // by hash ([`super::by_hash::OWN_BARRIERS`]) or the static phase proof
+    // ([`auto_own_barriers`]): the reservation may be on a counter in LDS
+    let _ = lds_counter;
     fn of(kind: &HashMap<Value, Wave>, v: Option<Value>) -> Wave {
         v.and_then(|v| kind.get(&v).copied()).unwrap_or(Wave::Plain)
     }
@@ -2560,21 +2569,56 @@ struct Meetings {
 /// ([`lds_left_out`]).
 #[derive(Default)]
 struct LdsLeft {
-    /// LDS reads in blocks every lane runs, by (IR block, instruction).
-    reads: HashSet<(usize, usize)>,
+    /// LDS accesses in blocks every lane runs whose preceding barrier is skipped, by (IR block, instruction).
+    skipped: HashSet<(usize, usize)>,
     /// Per IR block: the meetings of [`lds_meetings`] at its start and before its exit.
+
     start: Vec<bool>,
     exit: Vec<bool>,
 }
 
 /// What an instruction is to the order of LDS accesses ([`lds_left_out`]).
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LdsUse {
     Read,
+    /// Commutative, associative non-returning LDS RMW (`ds_add_u32`, bitwise/min/max).
+    PureAtomic,
     Write,
     /// The program's own `s_barrier`.
     Barrier,
     None,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LdsPhase {
+    Clean,
+    ReadOnly,
+    AtomicOnly,
+    Dirty,
+}
+
+impl LdsPhase {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Clean, x) | (x, Self::Clean) => x,
+            (a, b) if a == b => a,
+            _ => Self::Dirty,
+        }
+    }
+}
+
+fn is_pure_lds_atomic(name: &str) -> bool {
+    matches!(
+        name,
+        "ds_add_u32"
+            | "ds_or_b32"
+            | "ds_and_b32"
+            | "ds_xor_b32"
+            | "ds_min_i32"
+            | "ds_min_u32"
+            | "ds_max_i32"
+            | "ds_max_u32"
+    )
 }
 
 fn lds_use(inst: &Inst) -> LdsUse {
@@ -2583,6 +2627,7 @@ fn lds_use(inst: &Inst) -> LdsUse {
         Fields::Ds { .. } if name.starts_with("ds_swizzle") || name.contains("permute") => LdsUse::None,
         // (as `lds_meetings` and `Lower::inst` tell them)
         Fields::Ds { .. } if name.starts_with("ds_read") => LdsUse::Read,
+        Fields::Ds { .. } if is_pure_lds_atomic(name) => LdsUse::PureAtomic,
         Fields::Ds { .. } => LdsUse::Write,
         // (a load into LDS, which the lowering refuses: taken to write all the same)
         Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } => LdsUse::Write,
@@ -2591,15 +2636,127 @@ fn lds_use(inst: &Inst) -> LdsUse {
     }
 }
 
+/// Whether the static LDS phase proof ([`auto_own_barriers`]) may promote a console
+/// wave64 compute program to host waves on its own: opt out with
+/// `LARP_AUTO_LDS_BARRIERS=0` (part of [`crate::SWITCHES`]).
+fn auto_lds_barriers_on() -> bool {
+    std::env::var_os("LARP_AUTO_LDS_BARRIERS").is_none_or(|v| v != "0")
+}
+
+/// Static CFG phase analysis proving a console wave64 compute program needs only its own
+/// `s_barrier`s under `LOCAL_WAVES`: every LDS phase between all-lane `s_barrier`s is purely
+/// read-only or purely atomic (non-returning commutative/associative atomics, plus
+/// `ds_add_rtn_u32` when `wave_local_with(..., true)` verifies the allocation idiom), with no
+/// non-atomic `ds_write` and room inside the 8192-dword LDS cap for `wave_base` (and `gone`).
+/// (OceanDrive `8fcedacedb`.)
+pub(super) fn auto_own_barriers(p: &Program, st: &Structured, lds_dwords: u32, group: u32) -> bool {
+    if !auto_lds_barriers_on() {
+        return false;
+    }
+    if lds_dwords == 0 || group <= 32 {
+        return false;
+    }
+    let extra = 1 + if crate::ir::gone_on() && !crate::ir::left(p).is_empty() { group.div_ceil(32) } else { 0 };
+    if lds_dwords.saturating_add(extra) > 8192 {
+        return false;
+    }
+    let (Some(all), Some(tests)) = (all_lane_blocks(st), own_loop_tests(st)) else {
+        return false;
+    };
+    let n = p.blocks.len().min(st.exits.len()).min(all.len());
+    if n == 0 || (0..n).any(|b| matches!(st.exits[b], LaneExit::Indirect)) {
+        return false;
+    }
+    let has_rtn_add = p.blocks.iter().take(n).flat_map(|b| &b.insts).any(|i| i.name() == "ds_add_rtn_u32");
+    if has_rtn_add && wave_local_with(p, st, true).is_err() {
+        return false;
+    }
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let step_block = |b: usize, mut state: LdsPhase| -> Option<LdsPhase> {
+        let sync_ok = all[b] && !tests.get(b).copied().unwrap_or(false);
+        for inst in &p.blocks[b].insts {
+            state = match lds_use(inst) {
+                LdsUse::None => state,
+                LdsUse::Barrier => {
+                    if sync_ok {
+                        LdsPhase::Clean
+                    } else {
+                        state
+                    }
+                }
+                LdsUse::Read => state.join(LdsPhase::ReadOnly),
+                LdsUse::PureAtomic => state.join(LdsPhase::AtomicOnly),
+                LdsUse::Write if has_rtn_add && inst.name() == "ds_add_rtn_u32" => state.join(LdsPhase::AtomicOnly),
+                LdsUse::Write => return None,
+            };
+            if state == LdsPhase::Dirty {
+                return None;
+            }
+        }
+        Some(state)
+    };
+    let mut phase_in = vec![LdsPhase::Clean; n];
+    loop {
+        let mut changed = false;
+        for b in 0..n {
+            let Some(out) = step_block(b, phase_in[b]) else {
+                return false;
+            };
+            if out == LdsPhase::Clean {
+                continue;
+            }
+            for t in succ(b) {
+                if t < n {
+                    let next = phase_in[t].join(out);
+                    if next == LdsPhase::Dirty {
+                        return false;
+                    }
+                    if next != phase_in[t] {
+                        phase_in[t] = next;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return true;
+        }
+    }
+}
+
+pub(super) fn own_barriers_lds(
+    p: &Program,
+    st: &Structured,
+    native: &crate::native::NativeProgram,
+) -> Option<u32> {
+    if let Some(own) = super::by_hash::current_lowering().own_barriers {
+        return Some(own);
+    }
+    let StageIo::Cs(cs) = &native.io else {
+        return None;
+    };
+    if !native.wave64 || !host_uses_wave32() {
+        return None;
+    }
+    let lds_dwords = cs.lds_bytes() / 4;
+    let group = cs.threads.iter().product::<u32>();
+    auto_own_barriers(p, st, lds_dwords, group).then_some(lds_dwords)
+}
+
 /// The LDS meetings of a split program left out:
-/// a meeting not before a write, where no LDS write lies after the last meeting kept on any way
-/// from the program's entry. The two host waves met there, or since the entry neither wrote; no
-/// write lies between that meeting and the next one kept either (a write's own meeting, and the
-/// one before a region that writes, always stay), so leaving it out joins two stretches between
-/// meetings that hold only reads, which need no order between the halves.
+/// a meeting where no conflicting write/atomic/read hazard exists since the last kept meeting
+/// along any path from entry (allowing consecutive `ReadOnly` reads, consecutive commutative
+/// `PureAtomic`s, and the first `Write` in a `Clean` phase to skip redundant host barriers).
+/// (OceanDrive `8fcedacedb`.)
 ///
 /// `all`: the blocks every lane runs, where each LDS access gets its meeting (with `meet` `None`,
-/// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
+/// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program
 /// `s_barrier` in such a block counts as a meeting kept; the barriers the lowering adds for its
 /// own dwords (`group_sync`) do not count.
 fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meetings]>) -> LdsLeft {
@@ -2622,50 +2779,84 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             LaneExit::End | LaneExit::Indirect => Vec::new(),
         }
     };
-    // Through block `b` entered with `dirty` (a write may lie after the last meeting kept): the
-    // state at its exit; with `left`, the meetings left out on the way are noted.
-    let walk = |b: usize, mut dirty: bool, mut left: Option<&mut LdsLeft>| -> bool {
+    // Through block `b` entered in `state`: the phase at its exit; with `left`, the skipped
+    // barriers/meetings on the way are recorded.
+    let walk = |b: usize, mut state: LdsPhase, mut left: Option<&mut LdsLeft>| -> LdsPhase {
         let m = meet_at(b);
         if m.start {
-            if !dirty && let Some(l) = left.as_deref_mut() {
-                l.start[b] = true;
+            if matches!(state, LdsPhase::Clean | LdsPhase::ReadOnly) {
+                if let Some(l) = left.as_deref_mut() {
+                    l.start[b] = true;
+                }
+            } else {
+                state = LdsPhase::Clean;
             }
-            dirty = false;
         }
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let lowered = !inside[b].contains(&i);
             match lds_use(inst) {
-                LdsUse::Write => dirty = true,
                 LdsUse::Read if lowered && own(b) => {
-                    if !dirty && let Some(l) = left.as_deref_mut() {
-                        l.reads.insert((b, i));
+                    if matches!(state, LdsPhase::Clean | LdsPhase::ReadOnly)
+                        && let Some(l) = left.as_deref_mut()
+                    {
+                        l.skipped.insert((b, i));
                     }
-                    dirty = false;
+                    state = LdsPhase::ReadOnly;
                 }
-                LdsUse::Barrier if lowered && all[b] => dirty = false,
-                _ => {}
+                LdsUse::Read => state = state.join(LdsPhase::ReadOnly),
+                LdsUse::PureAtomic if lowered && own(b) => {
+                    if matches!(state, LdsPhase::Clean | LdsPhase::AtomicOnly)
+                        && let Some(l) = left.as_deref_mut()
+                    {
+                        l.skipped.insert((b, i));
+                    }
+                    state = LdsPhase::AtomicOnly;
+                }
+                LdsUse::PureAtomic => state = state.join(LdsPhase::AtomicOnly),
+                LdsUse::Write if lowered && own(b) => {
+                    if state == LdsPhase::Clean
+                        && let Some(l) = left.as_deref_mut()
+                    {
+                        l.skipped.insert((b, i));
+                    }
+                    state = LdsPhase::Dirty;
+                }
+                LdsUse::Write => state = LdsPhase::Dirty,
+                LdsUse::Barrier if lowered && all[b] => state = LdsPhase::Clean,
+                LdsUse::Barrier | LdsUse::None => {}
             }
         }
         if m.exit {
-            if !dirty && !m.exit_writes && let Some(l) = left.as_deref_mut() {
-                l.exit[b] = true;
+            let skip = if m.exit_writes {
+                state == LdsPhase::Clean
+            } else {
+                matches!(state, LdsPhase::Clean | LdsPhase::ReadOnly)
+            };
+            if skip {
+                if let Some(l) = left.as_deref_mut() {
+                    l.exit[b] = true;
+                }
+            } else {
+                state = LdsPhase::Clean;
             }
-            dirty = false;
         }
-        dirty
+        state
     };
-    // to the fixpoint: a block's entry is dirty if the exit of a block before it is
-    let mut dirty_in = vec![false; n];
+    let mut phase_in = vec![LdsPhase::Clean; n];
     loop {
         let mut changed = false;
         for b in 0..n {
-            if !walk(b, dirty_in[b], None) {
+            let out = walk(b, phase_in[b], None);
+            if out == LdsPhase::Clean {
                 continue;
             }
             for t in succ(b) {
-                if t < n && !dirty_in[t] {
-                    dirty_in[t] = true;
-                    changed = true;
+                if t < n {
+                    let next = phase_in[t].join(out);
+                    if next != phase_in[t] {
+                        phase_in[t] = next;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -2673,9 +2864,9 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             break;
         }
     }
-    let mut left = LdsLeft { reads: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
+    let mut left = LdsLeft { skipped: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
     for b in 0..n {
-        walk(b, dirty_in[b], Some(&mut left));
+        walk(b, phase_in[b], Some(&mut left));
     }
     left
 }
@@ -3360,12 +3551,12 @@ impl<'a> Lower<'a> {
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
-            // by hash: the LDS the program's own arrays take, short of what the console allocates
-            let own_barriers = super::by_hash::current_lowering().own_barriers;
+            // by hash or static phase proof: the LDS the program's own arrays take
+            let own_barriers = own_barriers_lds(p, x.st, x.native);
             if let Some(own) = own_barriers {
                 s.lds_dwords = s.lds_dwords.min(own);
             }
-            // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
+            // each host wave on its own, with no barrier but the console's
             let own_barriers = own_barriers.is_some() && LOCAL_WAVES.get();
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
@@ -3514,7 +3705,7 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            if wave == 32 && x.native.wave64 {
+            if wave == 32 && x.native.wave64 && group > 32 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
@@ -8246,8 +8437,8 @@ impl<'a> Lower<'a> {
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
         if lds_barrier {
-            // (not before a read where no write lies since they met, `lds_left_out`)
-            let left = self.lds_left.reads.contains(&(b, i));
+            // (not before an access where static phase analysis proves no conflicting LDS hazard)
+            let left = self.lds_left.skipped.contains(&(b, i));
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
@@ -16804,6 +16995,112 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+}
+
+#[cfg(test)]
+mod lds_phase_tests {
+    use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    use crate::{ir, structure};
+
+    const fn ds_inst(op: u16, vdst: u8, addr: u8, data0: u8) -> [u32; 2] {
+        [
+            0x36 << 26 | (op as u32 & 0xFF) << 18,
+            (vdst as u32) << 24 | (data0 as u32) << 8 | addr as u32,
+        ]
+    }
+
+    const fn s_cmp_eq_u32(src0: u8, src1: u8) -> u32 {
+        0xBF00_0000 | 0x06 << 16 | (src1 as u32) << 8 | src0 as u32
+    }
+
+    const fn s_cbranch_scc0(rel_dwords: i16) -> u32 {
+        0xBF80_0000 | 0x04 << 16 | (rel_dwords as u16) as u32
+    }
+
+    fn build_lds_cs(words: &[u32], lds_bytes: u32, group_x: u32) -> (NativeProgram, ir::Program, structure::Structured) {
+        let mut code_words = words.to_vec();
+        code_words.push(0xBF81_0000); // s_endpgm
+        let rsrc2 = (7 << 1) | ((lds_bytes.div_ceil(512) & 0x1FF) << 15);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 16,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2, threads: [group_x, 1, 1] }),
+            code: code_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        (native, p, st)
+    }
+
+    #[test]
+    fn lds_left_out_phase_skips_safe_barriers_and_keeps_hazards() {
+        let mut words = Vec::new();
+        words.extend_from_slice(&ds_inst(0x000, 0, 0, 1)); // (0,0) ds_add_u32 -> Clean->AtomicOnly (skip)
+        words.extend_from_slice(&ds_inst(0x00a, 0, 0, 1)); // (0,1) ds_or_b32 -> AtomicOnly (skip)
+        words.push(0xBF8A_0000); // (0,2) s_barrier -> Clean
+        words.extend_from_slice(&ds_inst(0x036, 2, 0, 0)); // (0,3) ds_read_b32 -> Clean->ReadOnly (skip)
+        words.extend_from_slice(&ds_inst(0x036, 3, 0, 0)); // (0,4) ds_read_b32 -> ReadOnly (skip)
+        words.push(0xBF8A_0000); // (0,5) s_barrier -> Clean
+        words.extend_from_slice(&ds_inst(0x00d, 0, 0, 1)); // (0,6) ds_write_b32 -> Clean->Dirty (skip)
+        words.extend_from_slice(&ds_inst(0x00d, 0, 0, 2)); // (0,7) ds_write_b32 -> Dirty (keep!)
+        words.extend_from_slice(&ds_inst(0x036, 4, 0, 0)); // (0,8) ds_read_b32 -> Dirty->ReadOnly (keep!)
+        words.extend_from_slice(&ds_inst(0x000, 0, 0, 1)); // (0,9) ds_add_u32 -> ReadOnly->AtomicOnly (keep!)
+        words.extend_from_slice(&ds_inst(0x036, 5, 0, 0)); // (0,10) ds_read_b32 -> AtomicOnly->ReadOnly (keep!)
+        let (_, p, st) = build_lds_cs(&words, 1024, 64);
+        let all = super::all_lane_blocks(&st).expect("all");
+        let left = super::lds_left_out(&p, &st, &all, None);
+        for idx in [0, 1, 3, 4, 6] {
+            assert!(left.skipped.contains(&(0, idx)), "expected inst {idx} barrier skipped");
+        }
+        for idx in [7, 8, 9, 10] {
+            assert!(!left.skipped.contains(&(0, idx)), "expected inst {idx} barrier kept");
+        }
+
+        // Loop with ds_write_b32 and no s_barrier inside must NOT skip the write barrier on fixpoint.
+        let mut loop_words = vec![0x7E00_0200]; // v_mov_b32 v0, v0 (preheader before loop block)
+        loop_words.extend_from_slice(&ds_inst(0x00d, 0, 0, 1));
+        loop_words.push(s_cmp_eq_u32(0, 128));
+        loop_words.push(s_cbranch_scc0(-4));
+        let (_, lp, lst) = build_lds_cs(&loop_words, 1024, 64);
+        let lall = super::all_lane_blocks(&lst).expect("loop all");
+        let lleft = super::lds_left_out(&lp, &lst, &lall, None);
+        let write_pos = lp
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, blk)| blk.insts.iter().enumerate().map(move |(i, inst)| (b, i, inst)))
+            .find(|(_, _, inst)| inst.name() == "ds_write_b32")
+            .map(|(b, i, _)| (b, i))
+            .expect("ds_write_b32 in loop");
+        assert!(!lleft.skipped.contains(&write_pos), "loop write barrier must stay");
+    }
+
+    #[test]
+    fn auto_own_barriers_accepts_phased_atomics_and_rejects_hazards() {
+        let mut ok_words = Vec::new();
+        ok_words.extend_from_slice(&ds_inst(0x000, 0, 0, 1));
+        ok_words.extend_from_slice(&ds_inst(0x00a, 0, 0, 1));
+        ok_words.push(0xBF8A_0000);
+        ok_words.extend_from_slice(&ds_inst(0x036, 2, 0, 0));
+        let (_, p, st) = build_lds_cs(&ok_words, 1024, 64);
+        assert!(super::auto_own_barriers(&p, &st, 256, 64));
+        assert!(!super::auto_own_barriers(&p, &st, 8192, 64));
+        assert!(!super::auto_own_barriers(&p, &st, 256, 32));
+
+        let mut mixed_words = Vec::new();
+        mixed_words.extend_from_slice(&ds_inst(0x000, 0, 0, 1));
+        mixed_words.extend_from_slice(&ds_inst(0x036, 2, 0, 0));
+        let (_, mp, mst) = build_lds_cs(&mixed_words, 1024, 64);
+        assert!(!super::auto_own_barriers(&mp, &mst, 256, 64));
+
+        let mut write_words = Vec::new();
+        write_words.extend_from_slice(&ds_inst(0x00d, 0, 0, 1));
+        let (_, wp, wst) = build_lds_cs(&write_words, 1024, 64);
+        assert!(!super::auto_own_barriers(&wp, &wst, 256, 64));
     }
 }
 

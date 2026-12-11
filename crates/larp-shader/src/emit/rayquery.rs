@@ -32,6 +32,12 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
 use crate::native::RootType;
 
+/// `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH` (`0x4`): for visibility-only
+/// queries (no candidate body, no committed-t output: hit/miss only), the
+/// traversal may stop at the first opaque hit instead of searching for the
+/// closest one.
+const RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
+
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
 /// `larp-gpu::rt` contain triangle geometry only (no procedural AABBs), so
 /// setting this static flag lets the GPU driver/RT cores take the hardware
@@ -55,6 +61,19 @@ struct Ray {
     tmin: V,
     /// As dwords: origin, direction, t min, t max.
     ray: [V; 8],
+}
+
+/// The trace flags for a candidate-less query: the site's flags with
+/// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`, plus
+/// `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH` for a visibility-only site
+/// (no candidate body and no committed-t output: only hit/miss), whose
+/// traversal may end at the first opaque hit.
+fn query_flags(site: &sites::Site) -> u32 {
+    let mut flags = site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
+    if site.body.is_none() && !site.needs_t() {
+        flags |= RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
+    }
+    flags
 }
 
 /// The query of a site with a candidate body, from its trace at E to its committed hit at
@@ -127,7 +146,7 @@ impl<'a> Lower<'a> {
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
-        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        let flags = self.s.m.i32(query_flags(site));
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let mask = self.s.m.i32(site.mask);
         let mut args = vec![rq, handle, flags, mask];
@@ -533,5 +552,59 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(store, Term::Br(join));
         self.cur = join;
+    }
+}
+#[cfg(test)]
+mod visibility_flag_tests {
+    use super::sites::{Body, Commit, Meaning, Site, Tmin};
+    use super::{RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, query_flags};
+
+    fn test_site(outputs: &'static [(u8, Meaning)], body: Option<Body>) -> Site {
+        Site {
+            entry: 0,
+            exit: 0,
+            test: 0,
+            bottom: None,
+            ray: [0; 7],
+            view: 0,
+            roots: &[],
+            flags: 0,
+            mask: 0,
+            tmin: Tmin::Const(0.0),
+            outputs,
+            loads: &[],
+            body,
+            pair: None,
+        }
+    }
+
+    #[test]
+    fn visibility_only_query_sets_accept_first_hit() {
+        let vis = test_site(&[(0, Meaning::Hit), (1, Meaning::Zero)], None);
+        let flags = query_flags(&vis);
+        assert_eq!(
+            flags & RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES,
+            RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES,
+        );
+        assert_eq!(
+            flags & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+        );
+
+        // A committed-t output needs the closest hit: no early end.
+        let t = test_site(&[(0, Meaning::Hit), (1, Meaning::CommittedTOrEntry)], None);
+        assert_eq!(query_flags(&t) & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0);
+
+        // A candidate body decides between candidates: no early end.
+        let body = Body {
+            c: 0,
+            j: 0,
+            decision: 0,
+            commit: Commit::Eq(0),
+            candidates: &[],
+            loads: &[],
+        };
+        let cand = test_site(&[(0, Meaning::Hit), (1, Meaning::Zero)], Some(body));
+        assert_eq!(query_flags(&cand) & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0);
     }
 }

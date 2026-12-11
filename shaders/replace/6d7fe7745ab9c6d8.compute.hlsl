@@ -143,12 +143,7 @@ RWByteAddressBuffer rt_pool : register(u254, space1);
 // the copy of its bottom level, or all ones. Read only.
 RWByteAddressBuffer rt_instances0 : register(u248, space1);
 RWByteAddressBuffer rt_instances1 : register(u249, space1);
-// The counters: from byte RT_COUNTS_AT, block b (0 site 1, 1 sites 2 and 5, 2 site 3, 3 sites 4
-// and 6) at dword 3b lanes at its position test, 3b + 1 lanes with positions, 3b + 2 normals of
-// length 0; dword 12 lanes at the facing test, 13 lanes passing it.
-RWByteAddressBuffer rt_counts : register(u252, space1);
 #define RT_NONE 4294967295u
-#define RT_COUNTS_AT 34000u
 // The pool address of triangle `primitive` of geometry `geometry` in the copy at `copy`, or
 // RT_NONE (no copy, or no such triangle in it).
 uint rt_triangle(uint copy, uint geometry, uint primitive)
@@ -163,19 +158,6 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
         return RT_NONE;
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
 }
-// Diagnostic builds add the active lanes where `lanes` holds to counter `i`, once a wave.
-void rt_count(uint i, bool lanes)
-{
-#ifdef LARP_RT_COUNTS
-    uint n = WaveActiveCountBits(lanes);
-    if (WaveIsFirstLane() && n != 0u)
-    {
-        uint was;
-        rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
-    }
-#endif
-}
-
 Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWBuffer<float4> heap_rwbuf(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -1012,7 +994,7 @@ void comp_main()
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
+                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _742, rq_ray);
                                                 while (rq.Proceed())
                                                 {
                                                     // The title's stop (console 0xD44-0xD6C): a pass a candidate; at the cap (cb +0x1AC, _1013 <= the
@@ -1753,8 +1735,6 @@ void comp_main()
                                                     // The position reads: the committed hit's triangle in its bottom level's copy
                                                     // (rq1_tri), when its instance has one.
                                                     bool _15883 = rq1_tri != RT_NONE;
-                                                    rt_count(0u, true);
-                                                    rt_count(1u, _15883);
                                                     bool _15884 = !_15883;
                                                     uint _32334;
                                                     uint _32337;
@@ -1848,7 +1828,6 @@ void comp_main()
                                                         uint _16218 = min((_213 + _16208), 999999u);
                                                         uint _16223 = min((asuint(_16205.y) + (_16084 & 65535u)), 2147483584u) >> 2u;
                                                         float3 _16233 = asfloat(rt_pool.Load3(rq1_tri + 24u));
-                                                        rt_count(2u, !(dot(cross(_16135 - _16184, _16233 - _16184), cross(_16135 - _16184, _16233 - _16184)) > 0.0f));
                                                         float _16234 = _16233.x;
                                                         float _16236 = _16233.y;
                                                         float _16238 = _16233.z;
@@ -2909,7 +2888,7 @@ void comp_main()
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                    rq.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
+                                                    rq.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _742, rq_ray);
                                                     while (rq.Proceed())
                                                     {
                                                         // The title's stop (console 0x2530-0x2538, 0x26F4): a pass a candidate; the query goes on while the cap
@@ -3775,7 +3754,7 @@ void comp_main()
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
+                                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _742, rq_ray);
                                                                 while (rq.Proceed())
                                                                 {
                                                                     // The title's stop (console 0x62A8-0x62B0, 0x646C): a pass a candidate; the query goes on while the cap
@@ -4574,8 +4553,6 @@ void comp_main()
                                                             // The position reads: the committed hit's triangle in its bottom level's copy
                                                             // (rq25_tri), when its instance has one.
                                                             bool _23535 = rq25_tri != RT_NONE;
-                                                            rt_count(3u, true);
-                                                            rt_count(4u, _23535);
                                                             bool _23536 = !_23535;
                                                             uint _31857;
                                                             uint _31860;
@@ -4667,7 +4644,6 @@ void comp_main()
                                                                 uint _23871 = min((_213 + _23861), 999999u);
                                                                 uint _23876 = min((asuint(_23858.y) + (_23736 & 65535u)), 2147483584u) >> 2u;
                                                                 float3 _23886 = asfloat(rt_pool.Load3(rq25_tri + 24u));
-                                                                rt_count(5u, !(dot(cross(_23780 - _23837, _23886 - _23837), cross(_23780 - _23837, _23886 - _23837)) > 0.0f));
                                                                 float _23887 = _23886.x;
                                                                 float _23889 = _23886.y;
                                                                 float _23891 = _23886.z;
@@ -5714,7 +5690,7 @@ void comp_main()
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
+                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _742, rq_ray);
                                                 while (rq.Proceed())
                                                 {
                                                     // The title's stop (console 0x39D4-0x39FC): a pass a candidate; at the cap (cb +0x1AC, _1013 <= the
@@ -6424,8 +6400,6 @@ void comp_main()
                                                     // The position reads: the committed hit's triangle in its bottom level's copy
                                                     // (rq3_tri), when its instance has one.
                                                     bool _4285 = rq3_tri != RT_NONE;
-                                                    rt_count(6u, true);
-                                                    rt_count(7u, _4285);
                                                     bool _4286 = !_4285;
                                                     uint _32937;
                                                     uint _32940;
@@ -6519,7 +6493,6 @@ void comp_main()
                                                         uint _4626 = min((_213 + _4616), 999999u);
                                                         uint _4631 = min((asuint(_4613.y) + (_4491 & 65535u)), 2147483584u) >> 2u;
                                                         float3 _4641 = asfloat(rt_pool.Load3(rq3_tri + 24u));
-                                                        rt_count(8u, !(dot(cross(_4542 - _4591, _4641 - _4591), cross(_4542 - _4591, _4641 - _4591)) > 0.0f));
                                                         float _4642 = _4641.x;
                                                         float _4644 = _4641.y;
                                                         float _4646 = _4641.z;
@@ -7575,7 +7548,7 @@ void comp_main()
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                    rq.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
+                                                    rq.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _742, rq_ray);
                                                     while (rq.Proceed())
                                                     {
                                                         // The title's stop (console 0x50C8-0x50D0, 0x528C): a pass a candidate; the query goes on while the cap
@@ -8372,7 +8345,7 @@ void comp_main()
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
+                                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _742, rq_ray);
                                                                 while (rq.Proceed())
                                                                 {
                                                                     // The title's stop (console 0x79D8-0x79E0, 0x7B9C): a pass a candidate; the query goes on while the cap
@@ -9152,8 +9125,6 @@ void comp_main()
                                                             // The position reads: the committed hit's triangle in its bottom level's copy
                                                             // (rq46_tri), when its instance has one.
                                                             bool _11611 = rq46_tri != RT_NONE;
-                                                            rt_count(9u, true);
-                                                            rt_count(10u, _11611);
                                                             bool _11612 = !_11611;
                                                             uint _32463;
                                                             uint _32466;
@@ -9243,7 +9214,6 @@ void comp_main()
                                                                 uint _11947 = min((_213 + _11937), 999999u);
                                                                 uint _11952 = min((asuint(_11934.y) + (_11812 & 65535u)), 2147483584u) >> 2u;
                                                                 float3 _11962 = asfloat(rt_pool.Load3(rq46_tri + 24u));
-                                                                rt_count(11u, !(dot(cross(_11863 - _11912, _11962 - _11912), cross(_11863 - _11912, _11962 - _11912)) > 0.0f));
                                                                 float _11963 = _11962.x;
                                                                 float _11965 = _11962.y;
                                                                 float _11967 = _11962.z;
@@ -10564,8 +10534,6 @@ void comp_main()
                                     float _25681 = _25680 + asfloat(_25673 ? asuint(_25675) : _24989);
                                     float _25686 = asfloat(_24485) * _25268;
                                     float _25687 = _25686 + asfloat(_25673 ? asuint(_25681) : _24989);
-                                    rt_count(12u, _25673);
-                                    rt_count(13u, _25673 && (0.100000001490116119384765625f <= _25687));
                                     _31488 = uint(4294967295u == (_25673 ? ((_25673 && (0.100000001490116119384765625f <= asfloat(_25673 ? asuint(_25687) : _24989))) ? 4294967295u : 0u) : 0u));
                                     _31489 = _25671;
                                     _31490 = _25672;
@@ -11254,7 +11222,7 @@ void comp_main()
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                    rq.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
+                                                    rq.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, rq_ray);
                                                     while (rq.Proceed())
                                                     {
                                                         // The title's stop (console 0xA4F4-0xA51C): a pass a candidate; at the cap (cb +0x1AC, _1013 <= the

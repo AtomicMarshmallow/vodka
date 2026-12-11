@@ -624,11 +624,11 @@ fn emit_forms(
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
-    if by_hash::rule(c) == Some(by_hash::Rule::LocalWaves)
+    if matches!(by_hash::rule(c), None | Some(by_hash::Rule::LocalWaves))
         && native.stage == HwStage::Cs
         && native.wave64
         && host_uses_wave32()
-        && lower::wave_local(p, st).is_ok()
+        && lower::wave_local(p, st, native).is_ok()
     {
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
@@ -666,10 +666,7 @@ fn emit_forms(
         // that is exact. Other programs are taken the same way last of all,
         // each half-wave giving its own results (approximate: a tile-wide
         // result becomes two half-tile ones).
-        let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
-            Ok(()) => true,
-            Err(_) => false,
-        };
+        let idiom = |p: &ir::Program, st: &structure::Structured| lower::wave_local(p, st, native).is_ok();
         // The program in two other forms: without its early-outs, and
         // without any branch that only skips code no lane is left for.
         let form = |p: Option<ir::Program>| {
