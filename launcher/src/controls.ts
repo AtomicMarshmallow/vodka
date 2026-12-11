@@ -102,7 +102,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dsTriggers',
     label: 'DualSense Adaptive Triggers',
-    description: 'Sends the game\'s own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.',
+    description: 'Sends the game\'s own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars). USB and Bluetooth; turns on by itself when a DualSense is connected. Off leaves the triggers slack. Without SDL3, or on a DualShock 4, off also drops the PS5 rumble curve and light bar.',
     control: 'toggle',
   },
   {
@@ -135,7 +135,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dsHaptics',
     label: 'DualSense Haptics (USB)',
-    description: 'Plays the game\'s PS5 haptic effects on the controller\'s actuators. USB cable only; the controller speaker stays silent.',
+    description: 'Plays the game\'s PS5 haptic effects on the controller\'s actuators. USB cable only. Windows sends them through the sound device "Speakers (DualSense Wireless Controller)": keep it enabled (disabled, there are no haptics), unmuted and at 100%, and keep your usual speakers as the default output. The controller speaker stays silent.',
     control: 'toggle',
   },
   {

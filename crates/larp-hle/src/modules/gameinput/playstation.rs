@@ -247,7 +247,9 @@ pub(super) fn configured_lightbar() -> Option<[u8; 3]> {
     *LIGHTBAR
 }
 
-fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
+/// A `LARP_DS_LIGHTBAR` colour: `off`, a name or `#rrggbb` (also read by
+/// `super::dualsense` for a DualSense on SDL).
+pub(super) fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
     let s = raw.trim();
     if s.eq_ignore_ascii_case("off") {
         return Some([0, 0, 0]);
@@ -1579,6 +1581,11 @@ mod host {
             // the path, as `vid_054c` (USB) or `vid&0002054c` (Bluetooth).
             let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
             if !lower.contains("054c") {
+                continue;
+            }
+            // A DualSense is SDL's, with the PS5 build's behaviour
+            // (`super::super::dualsense`): this reader leaves it alone.
+            if super::super::sdl::owns_dualsense() && super::in_path(&lower) == Some(super::Sony::DualSense) {
                 continue;
             }
             if lock().iter().any(|pad| pad.path == path)

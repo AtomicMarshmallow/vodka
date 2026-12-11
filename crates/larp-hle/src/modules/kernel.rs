@@ -264,6 +264,8 @@ pub fn save_pipelines_on_console_close() {
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title: aborts");
+    // The pads' triggers and motors are released here too, as in `exit`.
+    super::gameinput::shutdown();
     host::abort()
 }
 

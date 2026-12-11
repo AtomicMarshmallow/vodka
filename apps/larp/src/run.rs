@@ -229,10 +229,12 @@ pub fn run(
             }
         }
     }
-    // DualSense adaptive triggers, R2 notch, PS5 rumble curve, light bar and
-    // USB haptics (ported from larpcity/larp #1525/#1380/#1672): hooks into
-    // the title before it runs, and their release when `run` returns.
-    larp_hle::modules::gameinput::install_dualsense_triggers();
+    // The DualSense as on the PS5 (through SDL, from DualSense PS5 Parity), or
+    // the HID reader's adaptive triggers, R2 notch, PS5 rumble curve, light bar
+    // and USB haptics (from larpcity/larp #1525/#1380/#1672) without SDL3.dll:
+    // hooks into the title before it runs, and their release when `run`
+    // returns.
+    larp_hle::modules::gameinput::install_dualsense_triggers(&hash, image.base());
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {

@@ -45,6 +45,16 @@ impl Intensity {
         }
     }
 
+    /// Its launcher word.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Strong => "strong",
+            Self::Medium => "medium",
+            Self::Weak => "weak",
+            Self::Off => "off",
+        }
+    }
+
     fn scale_strength(self, strength: u8) -> u8 {
         let s = strength.clamp(1, 8);
         match self {

@@ -7,7 +7,8 @@
 //!
 //! One thread owns SDL. It starts it, then every [`TICK`] updates the pads,
 //! opens those that came and closes those that went, writes each slot's
-//! state into a snapshot, and applies the motor speeds the title asked for.
+//! state into a snapshot, and applies the motor speeds the title asked for
+//! (to a DualSense in the PS5 build's reports, `dualsense`).
 //! [`Sdl::pad`] reads the snapshot and never calls SDL. Pads take the lowest
 //! free slot in the order SDL lists them (the order they connected); a slot
 //! is free again when its pad goes. A pad beyond the slots gets one when
@@ -22,7 +23,7 @@
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
@@ -36,7 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, dualsense, host, lock,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -56,6 +57,8 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
+/// `SDL_JOYSTICK_CONNECTION_WIRELESS`.
+const SDL_JOYSTICK_CONNECTION_WIRELESS: c_int = 2;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
@@ -78,6 +81,12 @@ const BUTTONS: [(c_int, u32); 15] = [
     (14, RIGHT),
     (20, VIEW), // touchpad click
 ];
+/// `SDL_GAMEPAD_BUTTON_BACK`: Xbox View, a DualSense's Create. On a
+/// DualSense given the PS5 build's behaviour (`dualsense`) only the touchpad
+/// click is View (the map), as the title on a PS5 reads it: Create is the
+/// console's own there, never the game's, so it is given to the title as
+/// nothing.
+const BACK: c_int = 4;
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
 
@@ -108,6 +117,30 @@ const PS_TO_HID_HINTS: [(&CStr, &CStr); 3] = [
         c"0x054C/0x05C4,0x054C/0x09CC,0x054C/0x0BA0,0x054C/0x0CE6,0x054C/0x0DF2",
     ),
 ];
+
+/// The same for the DualShock 4 alone, when DualSenses are SDL's for the PS5
+/// build's behaviour ([`super::dualsense_through_sdl`]): SDL's own DualSense
+/// driver carries those reports (`dualsense`), and the HID reader leaves
+/// DualSenses alone ([`owns_dualsense`]).
+const DS4_TO_HID_HINTS: [(&CStr, &CStr); 2] = [
+    (c"SDL_JOYSTICK_HIDAPI_PS4", c"0"),
+    (c"SDL_GAMECONTROLLER_IGNORE_DEVICES", c"0x054C/0x05C4,0x054C/0x09CC,0x054C/0x0BA0"),
+];
+
+/// Set once SDL's gamepads run.
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether DualSenses are SDL's, with the PS5 build's behaviour: SDL runs
+/// and [`super::dualsense_through_sdl`]. The HID reader then opens none.
+pub(super) fn owns_dualsense() -> bool {
+    STARTED.load(std::sync::atomic::Ordering::Acquire) && super::dualsense_through_sdl()
+}
+
+/// Whether there is an `SDL3.dll` for [`Api::load`] to load: decided before
+/// the title runs, when SDL has not started yet.
+pub(super) fn dll_present() -> bool {
+    Api::folder().is_ok_and(|folder| folder.join("SDL3.dll").is_file())
+}
 
 /// Whether Sony's pads go to the HID reader rather than SDL: unless the
 /// PlayStation reader is off (`LARP_DUALSENSE=0`) or `LARP_DS_SDL=1`.
@@ -159,21 +192,33 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    get_real_gamepad_type: c"SDL_GetRealGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
+    get_gamepad_path: c"SDL_GetGamepadPath" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_connection_state: c"SDL_GetGamepadConnectionState" => unsafe extern "C" fn(Gamepad) -> c_int,
+    send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
+    hid_open_path: c"SDL_hid_open_path" => unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    hid_write: c"SDL_hid_write" => unsafe extern "C" fn(*mut c_void, *const u8, usize) -> c_int,
+    hid_close: c"SDL_hid_close" => unsafe extern "C" fn(*mut c_void) -> c_int,
 }
 
 impl Api {
-    /// `SDL3.dll` from `LARP_SDL_PATH`'s folder or the executable's, and its
-    /// path.
-    fn load() -> Result<(Api, PathBuf), String> {
-        let folder = match std::env::var_os("LARP_SDL_PATH").filter(|p| !p.is_empty()) {
+    /// The folder `SDL3.dll` is loaded from: `LARP_SDL_PATH`, else the
+    /// executable's.
+    fn folder() -> Result<PathBuf, String> {
+        Ok(match std::env::var_os("LARP_SDL_PATH").filter(|p| !p.is_empty()) {
             Some(folder) => PathBuf::from(folder),
             None => std::env::current_exe()
                 .map_err(|e| format!("no SDL3.dll: the executable's folder is not known ({e})"))?
                 .parent()
                 .map(PathBuf::from)
                 .unwrap_or_default(),
-        };
-        let path = folder.join("SDL3.dll");
+        })
+    }
+
+    /// `SDL3.dll` from `LARP_SDL_PATH`'s folder or the executable's, and its
+    /// path.
+    fn load() -> Result<(Api, PathBuf), String> {
+        let path = Api::folder()?.join("SDL3.dll");
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: a terminated path.
         let module = unsafe { LoadLibraryW(wide.as_ptr()) };
@@ -333,16 +378,28 @@ fn sdl() -> Result<(Api, String), String> {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
         }
         if ps_pads_to_hid() {
-            for (name, value) in PS_TO_HID_HINTS {
+            let (hints, what): (&[(&CStr, &CStr)], &str) = if super::dualsense_through_sdl() {
+                (
+                    &DS4_TO_HID_HINTS,
+                    "DualSense pads to SDL, with the PS5 build's triggers, light bar, rumble and haptics; DualShock 4 pads left to the HID reader",
+                )
+            } else {
+                (
+                    &PS_TO_HID_HINTS,
+                    "PlayStation pads left to the HID reader (adaptive triggers, light bar, rumble); LARP_DS_SDL=1 gives them to SDL",
+                )
+            };
+            for (name, value) in hints {
                 (api.set_hint)(name.as_ptr(), value.as_ptr());
             }
-            tracing::info!("host pads: PlayStation pads left to the HID reader (adaptive triggers, light bar, rumble); LARP_DS_SDL=1 gives them to SDL");
+            tracing::info!("host pads: {what}");
         }
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
             (api.quit)();
             return Err(format!("SDL's gamepads did not start: {why}"));
         }
+        STARTED.store(true, std::sync::atomic::Ordering::Release);
         // Nothing reads SDL's events here: the state is read from the pads.
         (api.set_joystick_events_enabled)(false);
         (api.set_gamepad_events_enabled)(false);
@@ -367,6 +424,16 @@ struct Pad {
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+    /// A DualSense's reports, which carry its motors (`dualsense`).
+    dualsense: Option<DualSense>,
+}
+
+/// A DualSense's motor levels as the title asked last, its reports, and its
+/// HID path.
+struct DualSense {
+    motors: (u16, u16),
+    output: dualsense::Output,
+    path: Option<CString>,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -384,11 +451,15 @@ fn buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
 }
 
 impl Raw {
-    fn read(api: &Api, gamepad: Gamepad) -> Raw {
+    /// `dualsense`: a DualSense the PS5 build's behaviour is given to (its
+    /// Create is read as nothing, see [`BACK`]).
+    fn read(api: &Api, gamepad: Gamepad, dualsense: bool) -> Raw {
         // SAFETY: an open gamepad and SDL's button and axis numbers.
         unsafe {
             Raw {
-                buttons: buttons_from(|button| (api.get_gamepad_button)(gamepad, button)),
+                buttons: buttons_from(|button| {
+                    !(dualsense && button == BACK) && (api.get_gamepad_button)(gamepad, button)
+                }),
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
             }
         }
@@ -439,6 +510,8 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// SDL refused a DualSense report (said once).
+    effect_refused: bool,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -458,6 +531,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        effect_refused: false,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -495,6 +569,9 @@ impl Thread<'_> {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
+            if let Some(ds) = &pad.dualsense {
+                dualsense::closed(ds.path.as_ref());
+            }
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
@@ -523,13 +600,15 @@ impl Thread<'_> {
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             let is_playstation = is_playstation_name(&name);
             tracing::info!(slot, is_playstation, "host pads: connected: {name}");
-            let raw = Raw::read(&self.api, gamepad);
+            let dualsense = self.dualsense(gamepad);
+            let raw = Raw::read(&self.api, gamepad, dualsense.is_some());
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
                 raw,
                 rumble: None,
+                dualsense,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -548,7 +627,7 @@ impl Thread<'_> {
             let Some(pad) = pad else {
                 continue;
             };
-            let raw = Raw::read(&self.api, pad.gamepad);
+            let raw = Raw::read(&self.api, pad.gamepad, pad.dualsense.is_some());
             if raw != pad.raw {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
@@ -570,14 +649,60 @@ impl Thread<'_> {
         }
     }
 
+    /// A DualSense's reports, for a pad SDL just opened that is one.
+    fn dualsense(&self, gamepad: Gamepad) -> Option<DualSense> {
+        // SAFETY: an open gamepad.
+        if !super::dualsense_through_sdl() || unsafe { (self.api.get_real_gamepad_type)(gamepad) } != dualsense::SDL_PS5 {
+            return None;
+        }
+        // SAFETY: as above; SDL's string or null, copied at once.
+        let path = unsafe {
+            let path = (self.api.get_gamepad_path)(gamepad);
+            (!path.is_null()).then(|| CStr::from_ptr(path).to_owned())
+        };
+        // SAFETY: as above.
+        let bluetooth = unsafe { (self.api.get_gamepad_connection_state)(gamepad) } == SDL_JOYSTICK_CONNECTION_WIRELESS;
+        let hid = dualsense::Hid {
+            open: self.api.hid_open_path,
+            write: self.api.hid_write,
+            close: self.api.hid_close,
+        };
+        dualsense::opened(hid, path.clone(), bluetooth);
+        Some(DualSense {
+            motors: (0, 0),
+            output: dualsense::Output::default(),
+            path,
+        })
+    }
+
     /// Sends the speeds the title asked for, and again those held (a request
-    /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
+    /// for an empty slot is dropped, as XInput's fails); 0, 0 stops. A
+    /// DualSense gets a report when its motors, triggers or light bar change.
     fn rumble(&mut self) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
             };
+            if let Some(ds) = &mut pad.dualsense {
+                if let Some(motors) = asked[slot] {
+                    ds.motors = motors;
+                }
+                let Some(report) = ds.output.next(ds.motors) else {
+                    continue;
+                };
+                // SAFETY: an open gamepad and our report.
+                if unsafe { (self.api.send_gamepad_effect)(pad.gamepad, report.as_ptr().cast(), report.len() as c_int) } {
+                    ds.output.delivered();
+                } else {
+                    ds.output.refused();
+                    if !self.effect_refused {
+                        self.effect_refused = true;
+                        tracing::warn!(slot, "DualSense: SDL refused a report: {}", self.api.error());
+                    }
+                }
+                continue;
+            }
             let held = pad
                 .rumble
                 .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
@@ -610,6 +735,9 @@ impl Thread<'_> {
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
+            if let Some(ds) = &pad.dualsense {
+                dualsense::closed(ds.path.as_ref());
+            }
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
         }
