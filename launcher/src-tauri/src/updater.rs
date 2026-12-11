@@ -526,6 +526,16 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Match the shader filenames packaged by scripts/build-release.ps1.
+fn release_shader_name(name: &str) -> bool {
+    let mut parts = name.split('.');
+    let hash = parts.next().unwrap_or_default();
+    hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && matches!(parts.next(), Some("compute" | "pixel" | "vertex" | "mesh"))
+        && matches!(parts.next(), Some("dxil" | "views" | "interface"))
+        && parts.next().is_none()
+}
+
 /// Extract validated payload entries from `archive_file` into `install_dir`.
 /// Returns any new `vodka-launcher.exe` bytes separately so the caller can perform
 /// self-replacement only after every non-launcher file (including `vodka.exe`) succeeds.
@@ -595,8 +605,10 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
         if let Ok(read_dir) = fs::read_dir(&shader_dir) {
             for entry in read_dir.flatten() {
                 let path = entry.path();
+                let name = entry.file_name().to_ascii_lowercase();
                 if path.is_file()
-                    && !new_shader_files.contains(&entry.file_name().to_ascii_lowercase())
+                    && name.to_str().is_some_and(release_shader_name)
+                    && !new_shader_files.contains(&name)
                 {
                     let _ = fs::remove_file(&path);
                 }
@@ -727,6 +739,13 @@ mod tests {
     #[test]
     fn archive_extraction_updates_release_files_and_preserves_user_data() {
         let dir = tempfile::tempdir().unwrap();
+        let shaders = dir.path().join("shader-replace");
+        fs::create_dir(&shaders).unwrap();
+        let retired = ["adc5c689b0552cc2.mesh.dxil", "adc5c689b0552cc2.mesh.views", "adc5c689b0552cc2.mesh.interface"];
+        let custom = ["notes.txt", "custom.dxil", "0123456789abcdef.pixel.dxil.bak", "not-a-valid-hash.pixel.dxil"];
+        for name in retired.into_iter().chain(custom) {
+            fs::write(shaders.join(name), b"old").unwrap();
+        }
         let data_dir = dir.path().join("data");
         fs::create_dir_all(&data_dir).unwrap();
         let save_file = data_dir.join("settings.ini");
@@ -762,6 +781,12 @@ mod tests {
             b"SHADER"
         );
         // User data untouched!
+        for name in custom {
+            assert_eq!(fs::read(shaders.join(name)).unwrap(), b"old", "{name}");
+        }
+        for name in retired {
+            assert!(!shaders.join(name).exists(), "{name}");
+        }
         assert_eq!(fs::read(&save_file).unwrap(), b"heat_haze=off\n");
         assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
     }
