@@ -205,7 +205,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'lazyPipelines',
     label: 'Lazy Pipeline Compilation',
-    description: 'Developer/benchmark shortcut — keep Off for normal gameplay to avoid 2–8s single-threaded compile freezes.',
+    description: 'Prepare compute and previously used graphics pipelines during loading. Unseen graphics can still stutter on first use. Leave off for full preloading.',
     control: 'toggle',
   },
   {
