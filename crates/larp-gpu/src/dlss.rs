@@ -1349,6 +1349,16 @@ fn release_idle(slot: &Mutex<FeatureSlot>) -> bool {
     feature.is_some()
 }
 
+/// Keep the DLSS Super Resolution feature resident in VRAM while DLSS Ray
+/// Reconstruction is active (`LARP_DLSS_KEEP_SR`: default on; set `0`/`off`
+/// to free SR when RR runs). Prevents synchronous NGX feature re-creation
+/// freezes on cutscenes and black fades that briefly drop back from RR to SR
+/// (credit: Xmarc / @recompdev).
+fn keep_sr_with_rr() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| crate::enabled_by_default("LARP_DLSS_KEEP_SR"))
+}
+
 impl Feature {
     fn needs_reset(&self, dispatch: u64, reset: bool) -> bool {
         reset || self.last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch)
@@ -1675,7 +1685,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
                 if succeeded(result) {
-                    release_idle(&ctx.feature);
+                    if !keep_sr_with_rr() {
+                        release_idle(&ctx.feature);
+                    }
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
                     EVALUATED.fetch_add(1, Relaxed);

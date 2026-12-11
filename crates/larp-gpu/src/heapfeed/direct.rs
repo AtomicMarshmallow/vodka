@@ -338,8 +338,9 @@ pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
-/// their bytes in the card buffer: a short spin, then yields. The feed's
-/// lock is not held.
+/// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
+/// backoff to avoid Windows priority-inversion starvation. The feed's lock is
+/// not held.
 pub(super) fn wait_written(epoch: u64) {
     let writing = &WRITING[(epoch & 1) as usize];
     for _ in 0..2_000 {
@@ -348,8 +349,14 @@ pub(super) fn wait_written(epoch: u64) {
         }
         std::hint::spin_loop();
     }
+    let mut yields = 0u32;
     while writing.load(Acquire) != 0 {
-        std::thread::yield_now();
+        if yields < 256 {
+            yields += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 }
 

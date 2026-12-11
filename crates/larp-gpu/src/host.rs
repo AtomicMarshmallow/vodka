@@ -5867,17 +5867,16 @@ impl Drop for MmcssGuard {
     }
 }
 
-/// Elevates the current worker thread (`larp-relay` / `larp-land`): uses
-/// `avrt.dll` MMCSS `"Games"` on `>12T` CPUs (or `LARP_MMCSS_RELAY=1`), and
-/// `THREAD_PRIORITY_ABOVE_NORMAL` on `<=12T` CPUs (avoiding MMCSS real-time
-/// priority inversion on 6-core CPUs while keeping frame submission and fence
-/// landing above normal translator/streaming workers).
+/// Elevates the current worker thread (`larp-relay` / `larp-land`): defaults
+/// to `THREAD_PRIORITY_ABOVE_NORMAL` on all CPUs to avoid Windows MMCSS
+/// real-time priority inversions (especially on hybrid P+E CPUs; credit:
+/// Xmarc / @recompdev). Set `LARP_MMCSS_RELAY=1` to opt into `avrt.dll`
+/// MMCSS `"Games"` registration.
 fn boost_mmcss_games() -> MmcssGuard {
     static USE_MMCSS: OnceLock<bool> = OnceLock::new();
     let use_mmcss = *USE_MMCSS.get_or_init(|| match std::env::var("LARP_MMCSS_RELAY").ok().as_deref().map(str::trim) {
         Some("1" | "on" | "true" | "ON" | "TRUE") => true,
-        Some("0" | "off" | "false" | "OFF" | "FALSE") => false,
-        _ => std::thread::available_parallelism().map_or(8, |n| n.get()) > 12,
+        _ => false,
     });
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
