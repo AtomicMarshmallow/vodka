@@ -263,6 +263,44 @@ pub fn set_async_hz(hz: u32) {
     ASYNC_HZ.store(hz.clamp(30, 360), Ordering::Relaxed);
 }
 
+/// Snapshot of live Frame Warp metrics for the expanded performance overlay.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OverlayStats {
+    pub(crate) mode: Mode,
+    /// `0` = armed/idle, `1` = NVIDIA Reflex 2 (NGX), `2` = Native gather, `3` = Native scatter.
+    pub(crate) backend: u8,
+    pub(crate) missing_dll: bool,
+    pub(crate) gpu_us: u64,
+    pub(crate) saved_ms: f32,
+    pub(crate) warp_deg: f32,
+    pub(crate) warped_frames: u64,
+    pub(crate) async_extra_frames: u64,
+}
+
+/// Lock-free live snapshot for the expanded overlay (`None` when Frame Warp is Off).
+#[inline]
+pub(crate) fn overlay_stats() -> Option<OverlayStats> {
+    if !active() {
+        return None;
+    }
+    let m = mode();
+    if m == Mode::Off {
+        return None;
+    }
+    let backend = ACTIVE_BACKEND.load(Ordering::Relaxed);
+    let missing_dll = m == Mode::Nvidia && backend == 0 && latewarp_dll_path().is_none();
+    Some(OverlayStats {
+        mode: m,
+        backend,
+        missing_dll,
+        gpu_us: u64::from(LAST_GPU_US.load(Ordering::Relaxed)),
+        saved_ms: LAST_SAVED_MS_X10.load(Ordering::Relaxed) as f32 / 10.0,
+        warp_deg: LAST_WARP_DEG_X100.load(Ordering::Relaxed) as f32 / 100.0,
+        warped_frames: WARPED_FRAMES.load(Ordering::Relaxed),
+        async_extra_frames: ASYNC_EXTRA_FRAMES.load(Ordering::Relaxed),
+    })
+}
+
 /// Live status string for the in-game F10 menu.
 pub fn status() -> String {
     let m = mode();

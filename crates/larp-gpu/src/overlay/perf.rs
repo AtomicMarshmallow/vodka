@@ -353,6 +353,8 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// Extra async-reprojected frames at the last refreshes, oldest first.
+        async_warps: VecDeque<(Instant, u64)>,
     }
 
     impl Sampler {
@@ -365,6 +367,7 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                async_warps: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
             }
         }
 
@@ -383,6 +386,7 @@ mod sampler {
             self.times.clone_from(&from.times);
             self.minute.clone_from(&from.minute);
             self.presents.clone_from(&from.presents);
+            self.async_warps.clone_from(&from.async_warps);
         }
     }
 
@@ -548,6 +552,14 @@ mod sampler {
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
+        }
+        if let Some(fw) = crate::framewarp::overlay_stats() {
+            s.async_warps.push_back((now, fw.async_extra_frames));
+            if s.async_warps.len() > PRESENT_SAMPLES {
+                s.async_warps.pop_front();
+            }
+        } else if !s.async_warps.is_empty() {
+            s.async_warps.clear();
         }
         if start_worker() {
             stage(s);
@@ -778,6 +790,18 @@ mod sampler {
                     rows.push(line("shared", format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])), over(g[1])));
                 }
             }
+            // Frame Warp metrics (only shown in the expanded panel when enabled).
+            if let Some(fw) = crate::framewarp::overlay_stats() {
+                let async_fps = match (self.async_warps.front(), self.async_warps.back()) {
+                    (Some(&(t0, c0)), Some(&(t1, c1))) if t1 > t0 && c1 >= c0 => {
+                        (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64()
+                    }
+                    _ => 0.0,
+                };
+                for (label, value, tone) in framewarp_rows(fw, async_fps) {
+                    rows.push(line(label, value, tone));
+                }
+            }
             // Host pipelines made and loaded so far; and, while any is being
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
@@ -787,6 +811,101 @@ mod sampler {
                 rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
             }
             Panel { columns: COLUMNS, rows }
+        }
+    }
+
+    /// Formats 1–2 compact Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).
+    fn framewarp_rows(
+        fw: crate::framewarp::OverlayStats,
+        async_fps: f64,
+    ) -> Vec<(&'static str, String, Tone)> {
+        let mut out = Vec::with_capacity(2);
+        if fw.missing_dll {
+            out.push(("frame warp", "no latewarp DLL".into(), Tone::Fixed));
+            return out;
+        }
+        if fw.backend == 0 && fw.warped_frames == 0 {
+            out.push(("frame warp", "armed".into(), Tone::Dim));
+            return out;
+        }
+        let tag = match (fw.mode, fw.backend) {
+            (_, 1) => "Reflex 2",
+            (crate::framewarp::Mode::AsyncReprojection, _) => "Async",
+            _ => "Native",
+        };
+        let saved = if fw.saved_ms >= 99.95 {
+            format!("-{:.0}ms", fw.saved_ms)
+        } else {
+            format!("-{:.1}ms", fw.saved_ms)
+        };
+        out.push(("frame warp", format!("{tag} {saved}"), Tone::Rgb(super::super::ok_rgb())));
+
+        let gpu_ms = fw.gpu_us as f64 / 1000.0;
+        let detail = if fw.mode == crate::framewarp::Mode::AsyncReprojection && async_fps >= 0.5 {
+            format!("+{async_fps:.0} fps  {gpu_ms:.2} ms")
+        } else {
+            format!("{gpu_ms:.2} ms  {:.1} deg", fw.warp_deg)
+        };
+        out.push(("warp gpu", detail, Tone::Value));
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::framewarp::{Mode, OverlayStats};
+
+        #[test]
+        fn framewarp_overlay_rows_fit_columns() {
+            let cases = [
+                (
+                    OverlayStats {
+                        mode: Mode::Nvidia,
+                        backend: 0,
+                        missing_dll: true,
+                        gpu_us: 0,
+                        saved_ms: 0.0,
+                        warp_deg: 0.0,
+                        warped_frames: 0,
+                        async_extra_frames: 0,
+                    },
+                    0.0,
+                ),
+                (
+                    OverlayStats {
+                        mode: Mode::Nvidia,
+                        backend: 1,
+                        missing_dll: false,
+                        gpu_us: 120,
+                        saved_ms: 21.6,
+                        warp_deg: 1.4,
+                        warped_frames: 100,
+                        async_extra_frames: 0,
+                    },
+                    0.0,
+                ),
+                (
+                    OverlayStats {
+                        mode: Mode::AsyncReprojection,
+                        backend: 3,
+                        missing_dll: false,
+                        gpu_us: 430,
+                        saved_ms: 100.0,
+                        warp_deg: 8.2,
+                        warped_frames: 700,
+                        async_extra_frames: 750,
+                    },
+                    31.4,
+                ),
+            ];
+            for (stats, async_fps) in cases {
+                for (label, value, _) in framewarp_rows(stats, async_fps) {
+                    assert!(
+                        label.len() + 1 + value.len() <= COLUMNS as usize,
+                        "row too wide: '{label}' + '{value}' > {COLUMNS}"
+                    );
+                }
+            }
         }
     }
 }
