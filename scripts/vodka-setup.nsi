@@ -100,17 +100,11 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
   ; Remove only files/folders installed by VODKA (preserve user files if any)
-  Delete "$INSTDIR\vodka.exe"
-  Delete "$INSTDIR\vodka-launcher.exe"
-  Delete "$INSTDIR\vodka-launcher.exe.old"
-  Delete "$INSTDIR\vodka.exe.old"
-  Delete "$INSTDIR\LICENSE"
-  Delete "$INSTDIR\README.md"
-  Delete "$INSTDIR\CHANGELOG.md"
+  !include "${UNINSTALL_FILES}"
   Delete "$INSTDIR\Uninstall.exe"
-  RMDir /r "$INSTDIR\shader-replace"
-  RMDir /r "$INSTDIR\scripts"
-  RMDir /r "$INSTDIR\licenses"
+  RMDir "$INSTDIR\shader-replace"
+  RMDir "$INSTDIR\scripts"
+  RMDir "$INSTDIR\licenses"
   RMDir "$INSTDIR"
 
   ; Clean registry entries

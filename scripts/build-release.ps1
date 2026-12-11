@@ -358,8 +358,18 @@ try {
         $nsi = Join-Path $PSScriptRoot 'vodka-setup.nsi'
         $icon = Join-Path $launcherDir 'src-tauri\icons\icon.ico'
         $setup = Join-Path $stage $setupName
+        # Derive the uninstaller from the ZIP allowlist. User scripts and
+        # custom replacements can share the same directories.
+        $uninstallFiles = Join-Path $stage 'uninstall-files.nsh'
+        $deletes = foreach ($entryName in $entryNames) {
+            if ($entryName -notmatch '^[a-zA-Z0-9_./-]+$' -or $entryName.Contains('..')) {
+                throw "Unexpected package name: $entryName"
+            }
+            'Delete "$INSTDIR\' + $entryName.Replace('/', '\') + '"'
+        }
+        Set-Content -LiteralPath $uninstallFiles -Value $deletes -Encoding ascii
         Invoke-Build $repo @{} {
-            & $makensis /V2 "/DVERSION=$version" "/DPAYLOAD=$payload" "/DICON=$icon" "/DOUTFILE=$setup" $nsi
+            & $makensis /V2 "/DVERSION=$version" "/DPAYLOAD=$payload" "/DICON=$icon" "/DOUTFILE=$setup" "/DUNINSTALL_FILES=$uninstallFiles" $nsi
         }
         if (-not (Test-Path -LiteralPath $setup -PathType Leaf) -or (Get-Item -LiteralPath $setup).Length -lt 1MB) {
             throw "NSIS installer '$setup' is missing or unexpectedly small."
