@@ -10,12 +10,15 @@
 //! while one waits for a take; and the first submission that can see the
 //! newest write in place, numbered by the host submissions' cut
 //! (`crate::heapfeed::direct_cut`). A close's upload is queued as before
-//! while a queued upload of the copy has not run or a submission in flight
-//! is the first to see the copy's newest write in place. The decision is
-//! made under `OWNED_SENDS` (so in order with the uploads queued around it);
-//! the bytes are written under the copy's own lock with `OWNED_SENDS` let
-//! go, inside the close's call, so before any title submission that comes
-//! after the close.
+//! while a queued upload of the copy has not run, while a submission in
+//! flight is the first to see the copy's newest write in place, or while a
+//! cut submission has not been handed to the card yet (`post_cut`). The
+//! decision is made under `OWNED_SENDS` (so in order with the uploads queued
+//! around it); the close enters the shared write epoch under it too, and the
+//! bytes are written under the copy's own lock with `OWNED_SENDS` let go,
+//! inside the close's call, so before any title submission that comes after
+//! the close. `heapfeed::cut` waits for the epoch, bumping it under the same
+//! lock, so it cannot miss an in-flight close.
 //!
 //! PCIe safety: the copy's mapping is write-combined card memory. It is only
 //! ever written (title memory is read beside it, never the card back, not
@@ -84,6 +87,14 @@ pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
     let len = shadow.len as usize;
     let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     let (finished, cut) = (crate::host::finished(), crate::heapfeed::direct_cut());
+    // A cut submission not yet handed to the card: a write stamped `cut + 1`
+    // now would land in card memory ahead of that submission's GPU reads.
+    if crate::heapfeed::post_cut() {
+        drop(sends);
+        COUNTS[2].fetch_add(1, Relaxed);
+        COUNTS[3].fetch_add(len as u64, Relaxed);
+        return false;
+    }
     if !crate::heapfeed::direct_may_write(d.marks[0].load(Relaxed), d.marks[1].load(Relaxed), finished, cut) {
         drop(sends);
         COUNTS[2].fetch_add(1, Relaxed);
@@ -91,6 +102,10 @@ pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
         return false;
     }
     d.marks[1].fetch_max(cut + 1, Relaxed);
+    // Enter the shared write epoch while `OWNED_SENDS` is still held, so
+    // `heapfeed::cut` (which bumps it under the same lock) cannot miss this
+    // close when it waits for the bytes.
+    let epoch = crate::heapfeed::direct_write_enter(1);
     #[cfg(feature = "diagnostics")]
     check::written(shadow);
     let writing = d.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -116,15 +131,9 @@ pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
         }
         crate::bufobj::sent(object, crate::bufobj::Sent::Close, into);
     }
-    // (Drains the write-combining buffers before the lock goes.)
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: `SFENCE` only orders the CPU's own stores; no memory is
-    // touched.
-    unsafe {
-        std::arch::x86_64::_mm_sfence()
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    // (Drains the write-combining buffers before the lock goes, and leaves
+    // the shared write epoch the cut waits for.)
+    crate::heapfeed::direct_write_done(epoch, 1);
     drop(writing);
     COUNTS[0].fetch_add(1, Relaxed);
     COUNTS[1].fetch_add(len as u64, Relaxed);

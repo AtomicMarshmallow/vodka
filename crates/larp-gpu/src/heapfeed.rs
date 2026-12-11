@@ -82,15 +82,57 @@ pub(crate) fn mapped_heap_allowed(upload_heaps: bool) -> bool {
 /// for the bytes of those decided before ([`direct`]).
 /// Nothing with `LARP_HEAP_DIRECT` and `LARP_OBJECT_DIRECT` off (two loads).
 pub(crate) fn cut(number: u64) {
-    if direct::in_use() {
-        let epoch = {
-            let _feed = feed();
-            direct::cut_locked(number)
-        };
-        direct::wait_written(epoch);
-    } else if crate::bufobj::direct_wanted() {
-        direct::cut_locked(number);
+    let heap = direct::in_use();
+    let obj = crate::bufobj::direct_wanted();
+    if !heap && !obj {
+        return;
     }
+    // The heap's cut, under the feed's lock while heap-direct writes are
+    // decided there (without them the numbering alone still moves, as
+    // before, since object-direct stamps read it).
+    let epoch = if heap {
+        let _feed = feed();
+        direct::cut_locked(number)
+    } else {
+        direct::cut_locked(number)
+    };
+    // P2: a second epoch bump serialized against object-direct closes (under
+    // `OWNED_SENDS`), so the waits below cannot miss one in flight.
+    let obj_epoch = if obj { Some(crate::shadow::cut_objdirect_epoch()) } else { None };
+    direct::wait_written(epoch);
+    if let Some(obj_epoch) = obj_epoch {
+        direct::wait_written(obj_epoch);
+    }
+}
+
+/// Submission `number`'s lists were handed to the card (`Host::submit`,
+/// right after `send_groups` / `send_lists`, on every path past [`cut`]
+/// via a guard): closes the post-cut window ([`direct`]).
+pub(crate) fn executed(number: u64) {
+    direct::executed(number);
+}
+
+/// Whether a cut submission has not been handed to the card yet: writes in
+/// place must fall back to their queued copies meanwhile ([`direct`]).
+pub(crate) fn post_cut() -> bool {
+    direct::post_cut()
+}
+
+/// The cut's second epoch bump for object-direct closes
+/// (`crate::shadow`, which holds `OWNED_SENDS` across it).
+pub(crate) fn bump_direct_epoch() -> u64 {
+    direct::bump_epoch_locked()
+}
+
+/// An object-direct close enters the shared write epoch: `n` writes decided
+/// (call with `OWNED_SENDS` held, before dropping it).
+pub(crate) fn direct_write_enter(n: usize) -> u64 {
+    direct::writing(n)
+}
+
+/// The `n` writes of `epoch` entered by [`direct_write_enter`] have landed.
+pub(crate) fn direct_write_done(epoch: u64, n: usize) {
+    direct::written(epoch, n)
 }
 
 /// The newest host submission past its cut ([`cut`]): a write in place now
@@ -2015,15 +2057,25 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
-        let direct_epoch = (!in_place.is_empty()).then(|| direct::writing(in_place.len()));
+        // `LARP_HEAP_DIRECT`: the memcpy order taken while the feed's lock
+        // is still held (P1: concurrent announcements' bytes land in
+        // decision order, never interleaved), the epoch entered under it
+        // too so the cut waits for these bytes.
+        let direct = if in_place.is_empty() {
+            None
+        } else {
+            Some((direct::write_order(), direct::writing(in_place.len())))
+        };
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
-        // `LARP_HEAP_DIRECT`: the bytes taken in place, with no lock held.
-        if let Some(direct_epoch) = direct_epoch {
+        // `LARP_HEAP_DIRECT`: the bytes taken in place, with no feed lock
+        // held but serialized against each other in announcement order.
+        if let Some((order, direct_epoch)) = direct {
             for &(from, dst, len) in &in_place {
                 take(from, dst, len);
             }
             direct::written(direct_epoch, in_place.len());
+            drop(order);
             in_place.clear();
         }
         // Made for a range that came out otherwise: dropped unlocked.

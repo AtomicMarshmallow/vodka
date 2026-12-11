@@ -176,6 +176,23 @@ static MARKS: OnceLock<Marks> = OnceLock::new();
 /// feed's lock.
 static CUT: AtomicU64 = AtomicU64::new(0);
 
+/// The newest host submission whose lists were handed to the card
+/// ([`executed`], fired from `Host::submit` right after `send_groups` /
+/// `send_lists`, on every path past the cut via a guard). P0 (#5707): a
+/// write in place decided while `CUT > EXECUTED` would be stamped
+/// `CUT + 1` ("first seen by N+1") yet land in card memory ahead of
+/// submission N's GPU reads, tearing across them; while the window is open
+/// every write falls back to its queued copy instead.
+static EXECUTED: AtomicU64 = AtomicU64::new(0);
+
+/// Serializes the card-buffer memcpys of writes decided in place, in
+/// announcement order. P1 (#5707): concurrent `written` calls otherwise race
+/// each other's write-combining stores over overlapping ranges. Taken while
+/// the feed's lock is still held (so memcpy order matches decision order)
+/// and released after the bytes land and drain; never the reverse order
+/// (the feed's lock is never acquired while this is held).
+static WRITE_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Raised at each cut, under the feed's lock; writes in place decided under
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -197,10 +214,23 @@ pub(super) fn start(heap_len: usize) {
     let _ = MARKS.set(Marks::new(heap_len));
 }
 
+/// Whether a cut submission has not been handed to the card yet (P0,
+/// #5707): writes in place must fall back to their queued copies meanwhile.
+pub(super) fn post_cut() -> bool {
+    CUT.load(Acquire) != EXECUTED.load(Acquire)
+}
+
 /// Heap offsets `[from, to)` (`from < to`): whether they may be written in
 /// place now. Under the feed's lock. Counted.
 pub(super) fn may(from: usize, to: usize) -> bool {
     let Some(m) = MARKS.get() else { return false };
+    // P0: decided after a cut but before its execute, a write stamped
+    // `CUT + 1` would land ahead of that submission's GPU reads.
+    if post_cut() {
+        COUNTS[4].fetch_add(1, Relaxed);
+        COUNTS[5].fetch_add((to - from) as u64, Relaxed);
+        return false;
+    }
     let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));
     let bytes = (to - from) as u64;
     match verdict {
@@ -281,6 +311,30 @@ pub(super) fn cut_locked(number: u64) -> u64 {
 /// The newest host submission past its cut ([`cut_locked`]).
 pub(super) fn cut_now() -> u64 {
     CUT.load(Relaxed)
+}
+
+/// Submission `number`'s lists were handed to the card: from here on a write
+/// decided in place is first seen by a later submission, so the post-cut
+/// window closes. Fired on every path past the cut (a guard in
+/// `Host::submit`); `fetch_max` so a stale fire can never move it back.
+pub(super) fn executed(number: u64) {
+    EXECUTED.fetch_max(number, Relaxed);
+}
+
+/// The cut's second epoch bump, for object-direct closes: call while holding
+/// `OWNED_SENDS` (`crate::shadow`), after [`cut_locked`]. Closes enter their
+/// write epoch under that same lock, so one is either counted in an epoch
+/// the cut waits for or enters the next one (decided after the cut, hence
+/// covered by the [`post_cut`] gate). Returns the waited epoch.
+pub(super) fn bump_epoch_locked() -> u64 {
+    EPOCH.fetch_add(1, Relaxed)
+}
+
+/// The card-buffer memcpy order of writes decided in place (P1, #5707):
+/// take while the feed's lock is still held, hold across the bytes landing
+/// and draining. Never acquire the feed's lock while this is held.
+pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
+    WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
@@ -438,5 +492,34 @@ mod tests {
     fn no_upload_heaps_falls_back_to_the_copy_queue() {
         assert!(!mapped_heap_allowed(false));
         assert!(mapped_heap_allowed(true));
+    }
+
+    #[test]
+    fn post_cut_window_and_epoch_wait() {
+        use std::sync::atomic::Ordering::Relaxed;
+        // P0: CUT past EXECUTED reads as post-cut until the execute fires.
+        // (Kept in one test so no other test can interleave on the globals.)
+        let cut = super::CUT.load(Relaxed).max(super::EXECUTED.load(Relaxed)) + 1;
+        super::cut_locked(cut);
+        assert!(super::post_cut(), "a cut without an execute must read as post-cut");
+        super::executed(cut);
+        assert!(!super::post_cut(), "the execute must close the window");
+        // P2: the shared epoch carries an in-flight write past a cut: the
+        // cut's waited epoch is the entered one, and its wait blocks until
+        // the bytes land. (This is the exact pattern `objdirect::written`
+        // and `heapfeed::cut` use.)
+        let epoch = super::writing(1);
+        let waited = super::cut_locked(super::CUT.load(Relaxed) + 1);
+        assert_eq!(waited, epoch);
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| super::wait_written(waited));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!waiter.is_finished(), "the cut must wait for the entered write's bytes");
+            super::written(epoch, 1);
+            waiter.join().unwrap();
+        });
+        // Leave no trace: close the second cut's window again.
+        super::executed(super::CUT.load(Relaxed));
+        assert!(!super::post_cut());
     }
 }
