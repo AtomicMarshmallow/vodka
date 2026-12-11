@@ -33,6 +33,9 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// Native experimental Frame Warp & Async Reprojection (`larp_gpu::framewarp`):
+    /// 0 off (default), 1 auto (NVIDIA Reflex 2 / Native), 2 nvidia, 3 native, 4 async.
+    FrameWarp,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -88,6 +91,7 @@ impl Target {
             Target::RayReconstruction => Some("off"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
+            Target::FrameWarp => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -106,6 +110,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
@@ -503,6 +508,22 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
+    },
+    Setting {
+        key: "frame_warp",
+        page: Page::Picture,
+        label: "Frame Warp (Experimental)",
+        about: "Warps each HUDless 3D frame to your latest mouse/controller aim right before display while keeping the HUD unwarped. Auto uses NVIDIA Reflex 2 (nvngx_latewarp.dll) when present or falls back to Native D3D12 Compute on any GPU. Async adds opportunistic reprojected frames between 30-60 FPS native frames. Off by default.",
+        target: Target::FrameWarp,
+        choices: &[
+            c("off", 0.0),
+            c("auto", 1.0),
+            c("nvidia", 2.0),
+            c("native", 3.0),
+            c("async", 4.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FRAME_WARP"),
     },
     Setting {
         key: "texture_detail",

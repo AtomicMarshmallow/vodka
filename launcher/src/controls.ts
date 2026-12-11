@@ -455,6 +455,7 @@ export const upscalingTabFields: string[] = [
   'frame_generator',
   'useMfgUnlocker',
   'reflex',
+  'frame_warp',
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
@@ -494,6 +495,7 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
   frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
+  frame_warp: 'Experimental (off by default). Warps each HUDless 3D frame to your latest mouse/controller aim right before display while keeping HUD unwarped. Auto uses NVIDIA Reflex 2 (nvngx_latewarp.dll) when installed or Native D3D12 Compute on any GPU; Async adds opportunistic reprojected frames between 30–60 FPS native frames.',
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
   motion_blur: 'Camera and object motion blur.',
   depth_of_field: 'Experimental. Off keeps distant scenes and backgrounds sharp (applies on next launch).',
@@ -563,6 +565,13 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'off', label: 'Off' },
     { value: 'on', label: 'On' },
     { value: 'boost', label: 'Boost' },
+  ],
+  frame_warp: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'auto', label: 'Auto' },
+    { value: 'nvidia', label: 'Reflex 2' },
+    { value: 'native', label: 'Native' },
+    { value: 'async', label: 'Async' },
   ],
   texture_detail: [
     { value: 'default', label: 'Full', matches: ['default', 'full'] },

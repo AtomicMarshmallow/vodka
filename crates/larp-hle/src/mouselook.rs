@@ -236,6 +236,12 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     let was_locked = LOOK_LOCKED_BY_BLOCK.swap(block_locked, Ordering::Relaxed);
     if block_locked != was_locked {
+        larp_gpu::framewarp::set_look_locked(
+            block_locked
+                || RIGHT_STICK_OVERRIDE.load(Ordering::Relaxed)
+                || STICK_ROUTED.load(Ordering::Relaxed)
+                || !CAPTURED.load(Ordering::Relaxed),
+        );
         tracing::info!(
             locked = block_locked,
             "mouse aiming: LookInputBlock camera-look lock state changed"
@@ -254,6 +260,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         0
     };
     let (dx, dy) = take_delta(block as usize, now_ms);
+    larp_gpu::framewarp::mark_input_consumed();
     if dx == 0 && dy == 0 {
         return;
     }
@@ -267,10 +274,12 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
                 if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
             };
             let (sx, sy) = (zoom(0x30), zoom(0x34));
+            let inv_y = INVERT_Y.load(Ordering::Relaxed);
+            larp_gpu::framewarp::update_mouse_scale(sens * sx, sens * sy, inv_y);
             // RAGE axes: mouse right turns clockwise (heading down), mouse
             // up (dy < 0) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
-            let dp = if INVERT_Y.load(Ordering::Relaxed) { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let dp = if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy;
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -658,6 +667,7 @@ fn raw_input(lparam: isize) {
             STICK_DELTA.add(mouse.lLastX, mouse.lLastY);
         } else {
             RAW_DELTA.add(mouse.lLastX, mouse.lLastY);
+            larp_gpu::framewarp::record_mouse_counts(mouse.lLastX, mouse.lLastY);
         }
     }
 }
