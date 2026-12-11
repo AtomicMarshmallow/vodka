@@ -7718,10 +7718,12 @@ impl Host {
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let mut gpu_holds = Vec::new();
         // Pre-resolve every op's texture index once in O(1) so wave-batched
         // barriers can run without re-hashing or re-allocating.
         enum ResolvedOp {
             Upload { op_idx: usize, into: usize },
+            GpuUpload { op_idx: usize, into: usize },
             Copy { op_idx: usize, from: usize, into: usize },
         }
         let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
@@ -7731,6 +7733,13 @@ impl Host {
                     buffers.push(buffer.clone());
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
                         resolved.push(ResolvedOp::Upload { op_idx, into: i });
+                    }
+                }
+                Op::GpuUpload { into, prepared, .. } => {
+                    buffers.push(prepared.raw.clone());
+                    gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                    if let Some(i) = find(&mut seen, &mut seen_idx, into) {
+                        resolved.push(ResolvedOp::GpuUpload { op_idx, into: i });
                     }
                 }
                 Op::Copy { from, into, .. } => {
@@ -7792,6 +7801,31 @@ impl Host {
                                     }
                                 }
                             }
+                            ResolvedOp::GpuUpload { op_idx, into } => {
+                                if let Op::GpuUpload { prepared, subresource, .. } = &ops[op_idx] {
+                                    // SAFETY: the list is open and buffers/gpu_holds retain
+                                    // prepared resources through submission.
+                                    crate::detile_gpu::record(&list, prepared);
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[into].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&prepared.output),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                    // The arena can hold another mip in this list or a
+                                    // later submission; each segment starts in common.
+                                    list.ResourceBarrier(&[transition(
+                                        &prepared.output,
+                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                        D3D12_RESOURCE_STATE_COMMON,
+                                    )]);
+                                }
+                            }
                             ResolvedOp::Copy { op_idx, from: f, into: i } => {
                                 if let Op::Copy { subresources, .. } = &ops[op_idx] {
                                     for &(source, destination) in subresources {
@@ -7823,6 +7857,16 @@ impl Host {
                                 wave_touched.push(into);
                             }
                             wave_ops.push(ResolvedOp::Upload { op_idx, into });
+                        }
+                        ResolvedOp::GpuUpload { op_idx, into } => {
+                            if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
+                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                            }
+                            if wave_state[into].is_none() {
+                                wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
+                                wave_touched.push(into);
+                            }
+                            wave_ops.push(ResolvedOp::GpuUpload { op_idx, into });
                         }
                         ResolvedOp::Copy { op_idx, from, into } => {
                             let conflict = from == into
@@ -7896,6 +7940,20 @@ impl Host {
         // Until this submission has finished (it is counted started).
         // Each arena buffer once: uploads share them (larpcity/larp#5399).
         retire_unique_upload_buffers(buffers);
+        // The GPU detiles' scratch outputs, each arena once: the hold beside
+        // each buffer keeps its arena (or dedicated buffer) alive until this
+        // submission has finished, as the upload buffers above.
+        let (gpu_holds, _gpu_bytes) = dedup_buffers_by_key(
+            gpu_holds,
+            |(buffer, _)| buffer.as_raw() as usize,
+            |(buffer, _)| {
+                // SAFETY: live D3D12 buffer resource.
+                usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX)
+            },
+        );
+        for hold in gpu_holds {
+            retire(hold);
+        }
         drop(seen);
         drop(ops);
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
