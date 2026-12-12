@@ -317,6 +317,8 @@ export default {
   "DualSense Adaptive Triggers": "Grilletti adattivi DualSense",
   "DualSense Controller": "Controller DualSense",
   "DualSense Haptics (USB)": "Feedback aptico DualSense (USB)",
+  "Controller Speaker": "Altoparlante del controller",
+  "Phone calls and the police radio also play on the controller (USB).": "Telefonate e radio della polizia si sentono anche dal controller (USB).",
   "Dynamic (game)": "Dinamico (gioco)",
   "Dynamic Weather Fix (Experimental)": "Correzione meteo dinamico (sperimentale)",
   "Dynamic changes color with the game.": "In modalità Dinamico il colore cambia in base al gioco.",

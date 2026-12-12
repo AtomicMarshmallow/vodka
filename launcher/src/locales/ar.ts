@@ -291,6 +291,8 @@ export default {
   "DualSense Adaptive Triggers": "الزنادان التكيفيان في DualSense",
   "DualSense Controller": "وحدة تحكم DualSense",
   "DualSense Haptics (USB)": "التأثيرات اللمسية في DualSense ‏(USB)",
+  "Controller Speaker": "مكبّر صوت وحدة التحكم",
+  "Phone calls and the police radio also play on the controller (USB).": "تُسمَع المكالمات الهاتفية ولاسلكي الشرطة من وحدة التحكم أيضًا (عبر USB).",
   "Duplicate name": "اسم مكرّر",
   "Dynamic (game)": "ديناميكي (حسب اللعبة)",
   "Dynamic Weather Fix (Experimental)": "إصلاح الطقس الديناميكي (تجريبي)",

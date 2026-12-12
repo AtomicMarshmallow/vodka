@@ -324,6 +324,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_WEATHER_FIX",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
+    "LARP_DS_SPEAKER",
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_LIGHTBAR",
     "LARP_MIP_BIAS",
@@ -594,6 +595,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if !launch.ds_haptics {
         child.env("LARP_DS_HAPTICS", "0");
+    }
+    // The pad's speaker (phone, calls, police radio): off keeps those sounds
+    // on the TV alone, as on a PS5 whose pad has no speaker.
+    if !launch.ds_speaker {
+        child.env("LARP_DS_SPEAKER", "0");
     }
     if matches!(launch.ds_trigger_strength.as_str(), "strong" | "medium" | "weak" | "off") {
         child.env("LARP_DS_TRIGGER_STRENGTH", &launch.ds_trigger_strength);
@@ -2199,6 +2205,7 @@ mod tests {
         launch.ds_input = PlayStationInput::Native;
         launch.ds_triggers = false;
         launch.ds_haptics = false;
+        launch.ds_speaker = false;
         launch.ds_trigger_strength = "weak".into();
         launch.ds_lightbar = "off".into();
         launch.mip_bias = Some(-0.5);
@@ -2221,6 +2228,7 @@ mod tests {
             "LARP_D3D12_DRED",
             "LARP_DUALSENSE",
             "LARP_DS_SDL",
+            "LARP_DS_SPEAKER",
         ] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
@@ -2272,6 +2280,7 @@ mod tests {
             for enabled in [true, false] {
                 config.launch.ds_triggers = enabled;
                 config.launch.ds_haptics = enabled;
+                config.launch.ds_speaker = enabled;
                 config.launch.ds_trigger_strength = "weak".into();
                 config.launch.ds_lightbar = "amber".into();
                 let child = prepare_command(&config, &root, Kind::Play).unwrap();
@@ -2280,7 +2289,7 @@ mod tests {
                 assert_eq!(launch_env(&child, "LARP_DS_SDL"), Some(sdl.into()));
                 assert_eq!(launch_env(&child, "LARP_DS_TRIGGER_STRENGTH"), Some("weak".into()));
                 assert_eq!(launch_env(&child, "LARP_DS_LIGHTBAR"), Some("amber".into()));
-                for key in ["LARP_DS_TRIGGERS", "LARP_DS_HAPTICS"] {
+                for key in ["LARP_DS_TRIGGERS", "LARP_DS_HAPTICS", "LARP_DS_SPEAKER"] {
                     assert_eq!(launch_env(&child, key), (!enabled).then(|| "0".into()));
                 }
             }

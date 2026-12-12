@@ -291,6 +291,8 @@ export default {
   "DualSense Adaptive Triggers": "DualSense uyarlanabilir tetikler",
   "DualSense Controller": "DualSense kontrolcü",
   "DualSense Haptics (USB)": "DualSense dokunsal geri bildirim (USB)",
+  "Controller Speaker": "Kontrolcü hoparlörü",
+  "Phone calls and the police radio also play on the controller (USB).": "Telefon görüşmeleri ve polis telsizi kontrolcüden de duyulur (USB).",
   "Duplicate name": "Aynı dosya adı",
   "Dynamic (game)": "Dinamik (oyun)",
   "Dynamic Weather Fix (Experimental)": "Dinamik hava durumu düzeltmesi (deneysel)",
