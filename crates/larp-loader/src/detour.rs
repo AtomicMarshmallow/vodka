@@ -366,3 +366,30 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
 }
+
+/// Aims the conditional jump at `target` (the six bytes `old`: `0F 8x` and
+/// a 32-bit displacement) at `hook`, through a relay of ours when `hook` is
+/// out of its reach; the condition is the instruction's own. On an error the
+/// code is as it was.
+///
+/// # Safety
+/// `target` is a near conditional jump in mapped code whose bytes are `old`;
+/// `hook` may be jumped to there (it continues the title's code with every
+/// register and the stack as they were) and lives as long as the process; no
+/// thread is executing those bytes (they go in before the title runs).
+pub unsafe fn jump_site(target: usize, old: &[u8; 6], hook: usize) -> Result<(), DetourError> {
+    if old[0] != 0x0F || old[1] & 0xF0 != 0x80 {
+        return Err(DetourError::OtherCode(target));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, 6) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    // The displacement counts from the end of the six bytes, as `reach`'s
+    // from the end of five bytes at `target + 1`.
+    let to = reach(target + 1, hook)?;
+    let mut new = *old;
+    new[2..].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }
+}

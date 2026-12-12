@@ -22,7 +22,10 @@
 //! - haptics: the title's `PadHaptics` submix at the PS5 build's gain, on
 //!   the pad's actuators over USB audio, band-limited as the PS5 sends it
 //!   to the pad (`haptics`), with the car's engine haptics set from the
-//!   PS5 build's settings objects (`vehicle`).
+//!   PS5 build's settings objects (`vehicle`);
+//! - the speaker: the PS5 build's `Pad` mix group, which the sounds made for
+//!   the pad's speaker (the phone, calls, the police radio) go to, on the
+//!   pad's speaker over the same USB audio (`speaker`).
 //!
 //! `LARP_DS_LOG=1` logs four times a second what went to the pad and how the
 //! title set the haptic levels (`watch`); `LARP_DS_RECORD=1` records the
@@ -42,6 +45,7 @@ mod limiter;
 mod notch;
 mod rumble;
 mod settings;
+mod speaker;
 mod trigger;
 mod vehicle;
 mod watch;
@@ -144,6 +148,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         ("adaptive speed limiter", unsafe { limiter::install(base) }),
         ("PS5 motor levels", unsafe { rumble::install(base) }),
         ("haptics", unsafe { haptics::install(base) }),
+        ("speaker", unsafe { speaker::install(base) }),
         ("engine haptics settings", unsafe { vehicle::install(base) }),
     ];
     for (what, result) in placed {
@@ -298,9 +303,9 @@ fn resolve(sent: Trigger, wanted: Trigger) -> Trigger {
     }
 }
 
-/// The 47 bytes for the motors (heavy, light), the triggers to send and
-/// the light bar.
-fn effects(heavy: u8, light: u8, left: Trigger, right: Trigger, lightbar: [u8; 3]) -> [u8; EFFECTS] {
+/// The 47 bytes for the motors (heavy, light), the triggers to send, the
+/// light bar and the pad's audio (`speaker`).
+fn effects(heavy: u8, light: u8, left: Trigger, right: Trigger, lightbar: [u8; 3], audio: speaker::Audio) -> [u8; EFFECTS] {
     let mut e = [0u8; EFFECTS];
     // Compatible vibration: the motor bytes, zero included (it stops).
     // "Disable audio haptics" (0x02) stays clear for the USB audio haptics,
@@ -323,6 +328,7 @@ fn effects(heavy: u8, light: u8, left: Trigger, right: Trigger, lightbar: [u8; 3
     // Every report sets the light bar, so SDL's colour never shows.
     e[1] |= 0x04;
     e[44..47].copy_from_slice(&lightbar);
+    speaker::set_report(&mut e, audio);
     e
 }
 
@@ -343,8 +349,10 @@ fn with_source(mut e: [u8; EFFECTS], haptics: bool) -> [u8; EFFECTS] {
 struct Sent {
     heavy: u8,
     light: u8,
+    audio: speaker::Audio,
     title: Title,
-    /// Whether the haptics audio was playing (see [`with_source`]).
+    /// Whether the haptics play on the actuators (see [`with_source`]): the
+    /// launcher's DualSense Haptics on and the pad's USB audio playing.
     haptics: bool,
 }
 
@@ -370,21 +378,25 @@ impl Output {
         let now = Sent {
             heavy: motor_byte(heavy),
             light: motor_byte(light),
+            audio: speaker::audio(self.sent.map_or(speaker::Audio::Untouched, |s| s.audio), false),
             title: with_feedback(settings.title(*lock(&TITLE)), super::Feedback::current().enabled()),
-            haptics: haptics::playing(),
+            haptics: settings.haptics && haptics::playing(),
         };
         if self.sent == Some(now) {
             return None;
         }
         let before = self.sent.map(|s| s.title).unwrap_or_default();
         self.pending = Some(now);
-        stats::sent(now.heavy, now.light);
+        if logging() {
+            stats::sent(now.heavy, now.light);
+        }
         let block = effects(
             now.heavy,
             now.light,
             resolve(before.left, now.title.left),
             resolve(before.right, now.title.right),
             now.title.lightbar.unwrap_or(LIGHTBAR_OFF),
+            now.audio,
         );
         Some(with_source(block, now.haptics))
     }
@@ -429,7 +441,9 @@ pub(super) fn opened(hid: Hid, path: Option<CString>, bluetooth: bool) {
     }
     if enabled() && OPEN.fetch_add(1, Ordering::AcqRel) == 0 {
         tracing::info!(bluetooth, "DualSense: connected; the PS5 build's triggers, light bar, rumble and haptics");
-        if settings::get().haptics {
+        // The pad's USB audio carries the haptics and the speaker: started
+        // for either.
+        if settings::get().haptics || speaker::installed() {
             haptics::start();
         }
     }
@@ -483,7 +497,8 @@ pub fn release() {
     };
     // A report SDL is writing now goes before ours.
     std::thread::sleep(Duration::from_millis(20));
-    let block = effects(0, 0, trigger::OFF, trigger::OFF, LIGHTBAR_SYSTEM);
+    // The speaker's output path back to the pad's own, if it played.
+    let block = effects(0, 0, trigger::OFF, trigger::OFF, LIGHTBAR_SYSTEM, speaker::audio(speaker::Audio::Untouched, true));
     for pad in lock(&PADS).iter() {
         let report = report(&block, pad.bluetooth);
         // SAFETY: SDL's HID calls, with a terminated path and our buffer.
@@ -581,7 +596,7 @@ mod tests {
     #[test]
     fn effects_layout() {
         let weapon = [0x25, 0x44, 0, 7, 0, 0, 0, 0, 0, 0, 0];
-        let e = effects(200, 100, [0; 11], weapon, [1, 2, 3]);
+        let e = effects(200, 100, [0; 11], weapon, [1, 2, 3], speaker::Audio::Untouched);
         assert_eq!(e[0], 0x01 | 0x04);
         assert_eq!(e[1], 0x40 | 0x04);
         assert_eq!((e[2], e[3]), (100, 200));
@@ -590,7 +605,7 @@ mod tests {
         assert_eq!(e[36], 0);
         assert_eq!(e[38], 0);
         assert_eq!(e[44..47], [1, 2, 3]);
-        let quiet = effects(0, 0, [0; 11], [0; 11], LIGHTBAR_OFF);
+        let quiet = effects(0, 0, [0; 11], [0; 11], LIGHTBAR_OFF, speaker::Audio::Untouched);
         assert_eq!(quiet[..2], [0x01, 0x40 | 0x04]);
         assert!(quiet[2..].iter().all(|&b| b == 0));
     }
@@ -621,11 +636,23 @@ mod tests {
 
     #[test]
     fn rumble_drives_the_actuators_only_with_the_haptics_off() {
-        let e = effects(200, 100, [0; 11], [0; 11], [1, 2, 3]);
+        let e = effects(200, 100, [0; 11], [0; 11], [1, 2, 3], speaker::Audio::Untouched);
         assert_eq!(with_source(e, true), e);
         let rumble = with_source(e, false);
         assert_eq!(rumble[0], 0x01 | 0x02);
         assert_eq!(rumble[1..], e[1..]);
+    }
+
+    #[test]
+    fn the_speaker_plays_with_the_haptics_off() {
+        // The launcher's DualSense Haptics off: the rumble drives the
+        // actuators (0x02), and the speaker's audio fields stay as they are.
+        let e = effects(200, 100, [0; 11], [0; 11], [1, 2, 3], speaker::Audio::Speaker);
+        let rumble = with_source(e, false);
+        assert_eq!(rumble[0], e[0] | 0x02);
+        assert_eq!(rumble[1..], e[1..]);
+        assert_eq!(rumble[0] & 0x80, 0x80);
+        assert_eq!(rumble[7] & 0x30, 0x30);
     }
 
     #[test]
@@ -658,7 +685,7 @@ mod tests {
 
     #[test]
     fn reports_frame_as_sdl() {
-        let block = effects(0, 0, trigger::OFF, trigger::OFF, LIGHTBAR_OFF);
+        let block = effects(0, 0, trigger::OFF, trigger::OFF, LIGHTBAR_OFF, speaker::Audio::Untouched);
         let usb = report(&block, false);
         assert_eq!(usb.len(), 48);
         assert_eq!(usb[0], 0x02);
