@@ -36,8 +36,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, dualsense, host, lock,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, Motors, PADS, Packets, PadState,
+    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, dualsense, host, lock,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -142,11 +142,22 @@ pub(super) fn dll_present() -> bool {
     Api::folder().is_ok_and(|folder| folder.join("SDL3.dll").is_file())
 }
 
-/// Whether Sony's pads go to the HID reader rather than SDL: unless the
-/// PlayStation reader is off (`LARP_DUALSENSE=0`) or `LARP_DS_SDL=1`.
+/// An explicit Native preference takes precedence over an inherited
+/// LARP_DS_SDL=1. Otherwise keep SDL and disabled-reader overrides.
+fn prefer_hid(mode: super::playstation::Mode, sdl_requested: bool) -> bool {
+    use super::playstation::Mode;
+    match mode {
+        Mode::Native => true,
+        Mode::Off => false,
+        Mode::Auto | Mode::Both => !sdl_requested,
+    }
+}
+
 fn ps_pads_to_hid() -> bool {
-    super::playstation::mode() != super::playstation::Mode::Off
-        && !std::env::var("LARP_DS_SDL").is_ok_and(|v| v.trim() == "1")
+    prefer_hid(
+        super::playstation::mode(),
+        std::env::var("LARP_DS_SDL").is_ok_and(|v| v.trim() == "1"),
+    )
 }
 
 type Gamepad = *mut c_void;
@@ -300,7 +311,7 @@ struct Shared {
     pads: Mutex<[Option<Snapshot>; PADS]>,
     /// The motor speeds the title asked for last per slot (low, high) that
     /// the thread has not sent yet.
-    rumble: Mutex<[Option<(u16, u16)>; PADS]>,
+    rumble: Mutex<[Option<Motors>; PADS]>,
 }
 
 /// The source: SDL's pads, the keyboard as with XInput.
@@ -315,7 +326,7 @@ impl Source for Sdl {
             self.packets.gone(slot);
             return None;
         };
-        self.packets.read(slot, pad.changes, pad.down, &pad.state);
+        self.packets.read(slot, pad.changes, pad.down);
         Some(pad.state)
     }
 
@@ -330,7 +341,7 @@ impl Source for Sdl {
     /// Leaves the speeds for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+        Box::new(move |slot, request| lock(&shared.rumble)[slot] = Some(request))
     }
 }
 
@@ -386,7 +397,7 @@ fn sdl() -> Result<(Api, String), String> {
             } else {
                 (
                     &PS_TO_HID_HINTS,
-                    "PlayStation pads left to the HID reader (adaptive triggers, light bar, rumble); LARP_DS_SDL=1 gives them to SDL",
+                    "PlayStation pads left to the HID reader (adaptive triggers, light bar, rumble). LARP_DS_SDL=1 selects SDL in Auto or Both mode only",
                 )
             };
             for (name, value) in hints {
@@ -423,15 +434,16 @@ struct Pad {
     name: String,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
-    rumble: Option<((u16, u16), Instant)>,
+    rumble: Option<(Motors, Instant)>,
     /// A DualSense's reports, which carry its motors (`dualsense`).
     dualsense: Option<DualSense>,
 }
 
 /// A DualSense's motor levels as the title asked last, its reports, and its
-/// HID path.
+/// HID path. The levels are read through [`Motors::speeds`], as for any
+/// other pad, so the in-game Vibration & Haptics Strength at 0 stops them.
 struct DualSense {
-    motors: (u16, u16),
+    motors: Motors,
     output: dualsense::Output,
     path: Option<CString>,
 }
@@ -669,7 +681,7 @@ impl Thread<'_> {
         };
         dualsense::opened(hid, path.clone(), bluetooth);
         Some(DualSense {
-            motors: (0, 0),
+            motors: Motors::default(),
             output: dualsense::Output::default(),
             path,
         })
@@ -688,7 +700,7 @@ impl Thread<'_> {
                 if let Some(motors) = asked[slot] {
                     ds.motors = motors;
                 }
-                let Some(report) = ds.output.next(ds.motors) else {
+                let Some(report) = ds.output.next(ds.motors.speeds()) else {
                     continue;
                 };
                 // SAFETY: an open gamepad and our report.
@@ -705,11 +717,14 @@ impl Thread<'_> {
             }
             let held = pad
                 .rumble
-                .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
-                .map(|(speeds, _)| speeds);
-            let Some(speeds @ (low, high)) = asked[slot].or(held) else {
+                .filter(|(request, sent)| {
+                    request.speeds() == (0, 0) || sent.elapsed() >= RUMBLE_RESEND
+                })
+                .map(|(request, _)| request);
+            let Some(request) = asked[slot].or(held) else {
                 continue;
             };
+            let speeds @ (low, high) = request.speeds();
             let stop = speeds == (0, 0);
             // SAFETY: an open gamepad.
             let sent = unsafe {
@@ -728,7 +743,7 @@ impl Thread<'_> {
                     self.api.error()
                 );
             }
-            pad.rumble = (!stop).then(|| (speeds, Instant::now()));
+            pad.rumble = (!stop).then(|| (request, Instant::now()));
         }
     }
 
@@ -762,6 +777,17 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_native_wins_over_sdl_without_changing_other_modes() {
+        use super::super::playstation::Mode;
+        for sdl in [false, true] {
+            assert!(prefer_hid(Mode::Native, sdl));
+            assert!(!prefer_hid(Mode::Off, sdl));
+            assert_eq!(prefer_hid(Mode::Auto, sdl), !sdl);
+            assert_eq!(prefer_hid(Mode::Both, sdl), !sdl);
+        }
+    }
 
     #[test]
     fn touchpad_click_and_back_both_map_to_view() {
