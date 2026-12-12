@@ -559,6 +559,9 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
             "Archive member {} exceeded size limit",
             rel.display()
         );
+        if rel == Path::new("vodka.exe") || rel == Path::new("larp.exe") || rel == Path::new("vodka-launcher.exe") {
+            ensure!(!bytes.is_empty(), "Empty executable in update: {}", rel.display());
+        }
         if rel == Path::new("vodka-launcher.exe") {
             launcher_bytes = Some(bytes);
         } else {
@@ -570,13 +573,18 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
     }
 
     ensure!(
-        !entries.is_empty() || launcher_bytes.is_some(),
-        "Downloaded release archive contained no VODKA files"
+        installed_vodka_exe || entries.iter().any(|(path, _)| path == Path::new("larp.exe")),
+        "Downloaded release archive is missing the core executable"
+    );
+    ensure!(
+        !installed_vodka_exe || launcher_bytes.is_some(),
+        "Downloaded VODKA release is missing vodka-launcher.exe"
     );
 
     // Replace vodka.exe first so if an external game process holds a lock we abort cleanly
     // before touching shader-replace/ or the launcher executable.
-    entries.sort_by_key(|(rel, _)| if rel == Path::new("vodka.exe") { 0 } else { 1 });
+    let core = if installed_vodka_exe { "vodka.exe" } else { "larp.exe" };
+    entries.sort_by_key(|(rel, _)| rel != Path::new(core));
 
     // Track shipped shader-replace/ files so retired .dxil/.views files left over from
     // older releases are pruned once the new release is written.
@@ -722,6 +730,49 @@ mod tests {
         let star = format!("{} *dist/vodka-win64.zip\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
         assert_eq!(parse_checksum("badhash  vodka-win64.zip", ASSET_NAME), None);
+    }
+
+    #[test]
+    fn incomplete_release_does_not_touch_installed_files() {
+        for (core, launcher) in [
+            (None, Some("launcher")),
+            (Some(""), Some("launcher")),
+            (Some("new"), Some("")),
+            (Some("new"), None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join("vodka.exe");
+            let readme = dir.path().join("README.md");
+            fs::write(&exe, b"installed").unwrap();
+            fs::write(&readme, b"original").unwrap();
+            let zip = tempfile::tempfile().unwrap();
+            let mut writer = zip::ZipWriter::new(zip);
+            let options = SimpleFileOptions::default();
+            writer.start_file("README.md", options).unwrap();
+            writer.write_all(b"update").unwrap();
+            if let Some(bytes) = launcher {
+                writer.start_file("vodka-launcher.exe", options).unwrap();
+                writer.write_all(bytes.as_bytes()).unwrap();
+            }
+            if let Some(bytes) = core {
+                writer.start_file("vodka.exe", options).unwrap();
+                writer.write_all(bytes.as_bytes()).unwrap();
+            }
+            assert!(apply_archive(writer.finish().unwrap(), dir.path()).is_err());
+            assert_eq!(fs::read(&exe).unwrap(), b"installed");
+            assert_eq!(fs::read(&readme).unwrap(), b"original");
+        }
+    }
+
+    #[test]
+    fn legacy_core_archive_still_installs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+        writer.start_file("larp.exe", SimpleFileOptions::default()).unwrap();
+        writer.write_all(b"legacy").unwrap();
+        let (launcher, migrated) = apply_archive(writer.finish().unwrap(), dir.path()).unwrap();
+        assert!(launcher.is_none() && !migrated);
+        assert_eq!(fs::read(dir.path().join("larp.exe")).unwrap(), b"legacy");
     }
 
     #[test]
