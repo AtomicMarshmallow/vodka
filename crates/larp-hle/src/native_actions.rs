@@ -190,6 +190,10 @@ const MINIGAME_RIGHT_STICK_HASHES: &[u32] = &[
     joaat("INPUT_MINIGAME_RIGHT_Y"),
     joaat("INPUT_MINIGAME_STICK_LR"),
     joaat("INPUT_MINIGAME_STICK_UD"),
+    // The van's slim jim break-in (names unknown): it disables `INPUT_LOOK_LR` / `INPUT_LOOK_UD`
+    // but leaves `INPUT_LOOK_*_ONLY` enabled, so the camera-look fallback below misses it.
+    0x8ca2_e22a,
+    0xbba2_a415,
 ];
 
 /// Normal world camera-look right-stick actions. When NONE of these are enabled
@@ -1462,6 +1466,8 @@ mod tests {
         assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x95f2_f193)); // INPUT_MINIGAME_FISHING_RIGHT_AXIS_Y
         assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x39ce_21f8)); // INPUT_MINIGAME_ROTATE_RIGHT_STICK_X
         assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x4b91_c57f)); // INPUT_MINIGAME_ROTATE_RIGHT_STICK_Y
+        assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x8ca2_e22a)); // van slim jim break-in, X
+        assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0xbba2_a415)); // van slim jim break-in, Y
         // Case-insensitive parity.
         assert_eq!(joaat("input_next_weapon"), joaat("INPUT_NEXT_WEAPON"));
     }
