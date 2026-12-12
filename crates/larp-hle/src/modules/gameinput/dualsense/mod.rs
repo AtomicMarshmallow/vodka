@@ -370,7 +370,7 @@ impl Output {
         let now = Sent {
             heavy: motor_byte(heavy),
             light: motor_byte(light),
-            title: settings.title(*lock(&TITLE)),
+            title: with_feedback(settings.title(*lock(&TITLE)), super::Feedback::current().enabled()),
             haptics: haptics::playing(),
         };
         if self.sent == Some(now) {
@@ -446,9 +446,29 @@ pub(super) fn closed(path: Option<&CString>) {
     }
 }
 
-/// Whether DualSenses get the PS5 build's reports (else SDL rumbles them).
+/// Whether DualSenses get the PS5 build's reports (else SDL rumbles them),
+/// from the launcher's PlayStation input choice: see [`ps5_route`].
 pub(super) fn reports() -> bool {
-    enabled()
+    ps5_route(super::playstation::mode(), std::env::var("LARP_DS_SDL").ok().as_deref())
+}
+
+/// The launcher's PlayStation input choice (`LARP_DUALSENSE`, `LARP_DS_SDL`):
+/// Auto (nothing set, the default) and SDL (`LARP_DS_SDL=1`) give a DualSense
+/// the PS5 build's behaviour. Native input (`LARP_DUALSENSE=native`) keeps it
+/// on the HID reader, as does an `LARP_DS_SDL=0` that Auto keeps, and with
+/// the reader off (`LARP_DUALSENSE=0`) it is SDL's as any other pad.
+fn ps5_route(mode: super::playstation::Mode, ds_sdl: Option<&str>) -> bool {
+    use super::playstation::Mode;
+    match mode {
+        Mode::Off | Mode::Native => false,
+        Mode::Auto | Mode::Both => ds_sdl.map(str::trim) != Some("0"),
+    }
+}
+
+/// The in-game Vibration & Haptics Strength at 0 ([`super::Feedback`]) stops
+/// the trigger effects, as on the HID reader; the light bar stays.
+fn with_feedback(title: Title, enabled: bool) -> Title {
+    if enabled { title } else { Title { left: [0; 11], right: [0; 11], ..title } }
 }
 
 /// Releases the triggers and stops the motors of every open DualSense,
@@ -573,6 +593,30 @@ mod tests {
         let quiet = effects(0, 0, [0; 11], [0; 11], LIGHTBAR_OFF);
         assert_eq!(quiet[..2], [0x01, 0x40 | 0x04]);
         assert!(quiet[2..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn playstation_input_picks_the_route() {
+        use super::super::playstation::Mode;
+        // Auto (the launcher sets nothing) and SDL: the PS5 build's behaviour.
+        assert!(ps5_route(Mode::Auto, None));
+        assert!(ps5_route(Mode::Auto, Some("1")));
+        assert!(ps5_route(Mode::Both, None));
+        // Native input, an LARP_DS_SDL=0 that Auto keeps, the reader off.
+        assert!(!ps5_route(Mode::Native, Some("0")));
+        assert!(!ps5_route(Mode::Native, Some("1")));
+        assert!(!ps5_route(Mode::Auto, Some(" 0 ")));
+        assert!(!ps5_route(Mode::Off, Some("1")));
+    }
+
+    #[test]
+    fn zero_strength_stops_the_triggers_not_the_light_bar() {
+        let title = Title { left: [0x21; 11], right: [0x26; 11], lightbar: Some([1, 2, 3]) };
+        assert_eq!(with_feedback(title, true), title);
+        assert_eq!(
+            with_feedback(title, false),
+            Title { left: [0; 11], right: [0; 11], lightbar: Some([1, 2, 3]) }
+        );
     }
 
     #[test]

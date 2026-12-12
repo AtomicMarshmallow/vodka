@@ -118,11 +118,17 @@ unsafe fn pad_haptics(base: usize) -> Option<usize> {
 /// ring, then the step as it was.
 extern "system" fn output_step(group: usize) -> usize {
     if super::active() && PLAYING.load(Ordering::Relaxed) {
-        // SAFETY: the title's group, on its mixer thread, after its mix.
-        unsafe {
-            if pad_haptics(BASE.load(Ordering::Relaxed)) == Some(group) {
-                take(group);
+        if super::super::Feedback::current().enabled() {
+            // SAFETY: the title's group, on its mixer thread, after its mix.
+            unsafe {
+                if pad_haptics(BASE.load(Ordering::Relaxed)) == Some(group) {
+                    take(group);
+                }
             }
+        } else {
+            // The in-game Vibration & Haptics Strength at 0: nothing more
+            // for the pad, and what waits is dropped, as on the HID reader.
+            lock(&RING).clear();
         }
     }
     // SAFETY: the step as it was, with its argument.

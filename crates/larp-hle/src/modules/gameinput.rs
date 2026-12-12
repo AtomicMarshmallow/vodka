@@ -192,8 +192,9 @@ pub fn xinput_connected() -> bool {
 }
 
 /// Whether DualSenses get the PS5 build's behaviour through SDL (`dualsense`,
-/// ported from DualSense PS5 Parity): unless `LARP_DUALSENSE=0`, whenever
-/// there is an `SDL3.dll` to carry it. Decided once, before the title runs.
+/// ported from DualSense PS5 Parity): with PlayStation input on Auto or SDL
+/// (`dualsense::reports`), whenever there is an `SDL3.dll` to carry it.
+/// Decided once, before the title runs.
 pub(crate) fn dualsense_through_sdl() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| dualsense::reports() && sdl::dll_present());
     *ON
