@@ -1867,19 +1867,34 @@ fn streamline_frame(
     *held(&SL_WARPED) = warped_for_present;
     static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
     const POST_REARM_GRACE: u32 = 5;
-    let active_count = if focus_regained {
-        REARM_GRACE.store(POST_REARM_GRACE, Relaxed);
-        let res = crate::streamline::dlssg_rearm(count);
-        tracing::info!(
-            generated_each = res.unwrap_or(count),
-            "DLSS frame generation: window focus regained; re-armed DLSS-G"
-        );
-        res
-    } else {
-        crate::streamline::dlssg(true, count)
+    let rearm = |requested, grace| {
+        let result = crate::streamline::dlssg_rearm(requested);
+        // Only allow estimated presentations after a successful off call.
+        REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
+        result
     };
-    let Some(active_count) = active_count else {
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
+    let active_count = if focus_regained {
+        let Some(rearmed) = rearm(count, POST_REARM_GRACE) else {
+            // Focus recovery already cleared the previous view and tried Off.
+            // Do not send a second slDLSSGSetOptions on this frame (#227).
+            FAILED[Generator::Dlss.index()].fetch_add(1, Relaxed);
+            SL_WAS_ON.store(false, Relaxed);
+            tracing::warn!(
+                requested = count,
+                "DLSS frame generation: window focus regained; re-arm failed, will retry on the next eligible present"
+            );
+            return false;
+        };
+        tracing::info!(
+            generated_each = rearmed,
+            "DLSS frame generation: window focus regained; DLSS-G re-enable scheduled"
+        );
+        rearmed
+    } else {
+        let Some(active) = crate::streamline::dlssg(true, count) else {
+            return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
+        };
+        active
     };
     SL_WAS_ON.store(true, Relaxed);
     if active_count != count {
@@ -1959,14 +1974,18 @@ fn streamline_frame(
             STUCK.store(0, Relaxed);
             let tries = TRIES.fetch_add(1, Relaxed) + 1;
             *held(&LAST_RETRY) = Some(Instant::now());
-            let _ = crate::streamline::dlssg(false, count);
+            // During stuck retries keep reporting only observed presentations.
+            let outcome = if rearm(active_count, 0).is_some() {
+                "DLSS-G re-enable scheduled"
+            } else {
+                "DLSS-G re-arm failed"
+            };
             tracing::warn!(
                 presents = SL_STUCK_AFTER,
                 tries,
                 state_ok = state.is_some(),
                 status = format_args!("{status:#x}"),
-                "DLSS frame generation: showed one frame a present that long; switched off to be \
-                 switched on again"
+                "DLSS frame generation: showed one frame per present; {outcome}"
             );
         }
     } else {
@@ -1978,20 +1997,19 @@ fn streamline_frame(
             STUCK.store(0, Relaxed);
             TRIES.store(0, Relaxed);
             *held(&LAST_RETRY) = Some(Instant::now());
-            REARM_GRACE.store(POST_REARM_GRACE, Relaxed);
             *earlier = None;
-            match crate::streamline::dlssg_rearm(active_count) {
+            match rearm(active_count, POST_REARM_GRACE) {
                 Some(rearmed) => tracing::info!(
                     generated_each = rearmed,
                     state_ok = state.is_some(),
                     status = format_args!("{status:#x}"),
-                    "DLSS frame generation: cooldown elapsed after stuck retries; re-armed DLSS-G"
+                    "DLSS frame generation: cooldown elapsed after stuck retries; DLSS-G re-enable scheduled"
                 ),
                 None => tracing::warn!(
                     requested = active_count,
                     state_ok = state.is_some(),
                     status = format_args!("{status:#x}"),
-                    "DLSS frame generation: cooldown re-arm failed; Streamline refused slDLSSGSetOptions"
+                    "DLSS frame generation: cooldown re-arm failed; Streamline unavailable or refused slDLSSGSetOptions"
                 ),
             }
         }

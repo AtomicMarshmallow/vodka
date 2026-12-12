@@ -420,7 +420,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS, FSR or XeSS to change the render scale.",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Reset,
@@ -430,7 +430,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: native 1.0 (DLAA under DLSS, Native AA under FSR; Series X only, needs the most VRAM), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Native uses DLAA with DLSS. Series S supports up to 2560x1440 (experimental). At 1920x1080, Quality renders at 1280x720.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -852,6 +852,18 @@ mod tests {
         assert_eq!(output_choice(" 2560x1600 "), Some((2560, 1600)));
         assert!(!title_lists(2560, 1600));
         assert_eq!(output_choice("3440x1440"), None);
+    }
+
+    #[test]
+    fn native_mode_and_series_s_help_fit_the_menu() {
+        let mode = SETTINGS.iter().find(|s| s.key == "upscaler_mode").unwrap();
+        assert!(lines(mode.about, 74) <= 2);
+        for size in ["1920x1080", "2560x1440"] {
+            assert!(mode.about.contains(size));
+            assert!(output_choice(size).is_some());
+        }
+        assert!(mode.choices.iter().any(|c| c.text == "native" && c.value == 1.0));
+        assert!(mode.choices.iter().any(|c| c.text == "quality" && c.value == 2.0 / 3.0));
     }
 
     #[test]

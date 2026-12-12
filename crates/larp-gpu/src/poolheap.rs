@@ -72,7 +72,7 @@
 //! is reserved by asking: a copy made and let go unused (another thread's
 //! was stored first) leaves nothing behind.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
@@ -97,6 +97,7 @@ struct Member {
     /// The object (several may be made at one address; the last is the
     /// member).
     object: usize,
+    placement: u64,
     /// The end of its title memory.
     end: usize,
     /// Its host copy's description (a buffer's: its bytes on 64 KiB), and
@@ -131,6 +132,9 @@ struct Layout {
     placement: u64,
     heaps: Vec<ID3D12Heap>,
     places: HashMap<usize, Place>,
+    /// Object-view keys (index AND generation), never host pointers or COM
+    /// references. The layout and its heaps can still drop immediately.
+    released: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -141,6 +145,7 @@ struct State {
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
     refused: Vec<(usize, usize, u64)>,
+    reset: ResetViews,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for State {}
@@ -149,6 +154,49 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keys from superseded placements only. As in slotfree, allow three submit
+/// frames for lists recorded before a reset to reach the queues. The host
+/// must still drain those queues before changing any shader-visible slot.
+#[derive(Default)]
+struct ResetViews {
+    after: u64,
+    keys: HashSet<u64>,
+}
+
+impl ResetViews {
+    fn add(&mut self, layout: &mut Layout, placement: u64, frame: u64) {
+        if layout.placement < placement && !layout.released.is_empty() {
+            self.keys.extend(layout.released.drain(..));
+            // Rapid successive resets share a pass after the last one's grace period.
+            self.after = self.after.max(frame.saturating_add(3));
+        }
+    }
+
+    fn take(&mut self, frame: u64, (started, finished): (u64, u64)) -> Option<HashSet<u64>> {
+        if self.keys.is_empty() || frame < self.after || started != finished {
+            return None;
+        }
+        Some(std::mem::take(self).keys)
+    }
+}
+
+/// Fast negative check at each submission. Only written under STATE.
+static RESET_AFTER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn reset_due() -> bool {
+    let after = RESET_AFTER.load(Acquire);
+    after != 0 && crate::frame::current() >= after
+}
+
+/// Under the submission lock after settling. Another reset may have
+/// extended the wait since reset_due, so recheck while taking the keys.
+pub(crate) fn reset_views() -> Option<HashSet<u64>> {
+    let mut g = state();
+    let keys = g.as_mut()?.reset.take(crate::frame::current(), crate::host::submissions())?;
+    RESET_AFTER.store(0, Release);
+    Some(keys)
 }
 
 // Since the start.
@@ -181,15 +229,31 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
+    let placement = crate::regions::pool_placements();
+    state().get_or_insert_with(State::default).members.insert(address, Member { object, placement, end, desc, casts });
 }
 
 /// `object` at `address` ended.
 pub(crate) fn gone(object: usize, address: usize) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    if s.members.get(&address).is_some_and(|m| m.object == object) {
-        s.members.remove(&address);
+    let Some(member) = s.members.get(&address).filter(|m| m.object == object) else { return };
+    let placement = member.placement;
+    s.members.remove(&address);
+    let matches = |l: &Layout| l.placement == placement && l.places.contains_key(&address);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !s.layouts.iter().any(matches) || !*ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_LET_GO")) {
+        return;
+    }
+    // Resource::drop calls us just before descriptor::forget invalidates
+    // the object's views. Never take the view table lock under STATE.
+    drop(g);
+    let keys = crate::descriptor::pool_view_keys(object);
+    if !keys.is_empty()
+        && let Some(s) = state().as_mut()
+        && let Some(layout) = s.layouts.iter_mut().find(|l| matches(l))
+    {
+        layout.released.extend(keys);
     }
 }
 
@@ -273,7 +337,12 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         // the title freed: their heaps stay with what is still placed in
         // them.
         let live = crate::regions::pool_ranges();
-        s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
+        let frame = crate::frame::current();
+        s.layouts.retain_mut(|l| {
+            s.reset.add(l, placement, frame);
+            l.placement == placement && live.contains(&l.range)
+        });
+        RESET_AFTER.store(s.reset.after, Release);
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
@@ -748,7 +817,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .enumerate()
         .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tiles }))
         .collect();
-    Ok(Layout { range, placement, heaps, places })
+    Ok(Layout { range, placement, heaps, places, released: Vec::new() })
 }
 
 /// The layout of a heap of tiles for members of `sizes` (bytes, alignment),
@@ -1042,6 +1111,44 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
         (common.min(bytes) as u128 * size as u128 / bytes.max(1) as u128) as u64
     };
     scaled(bytes_a, size_a).min(scaled(bytes_b, size_b))
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::*;
+
+    fn layout(placement: u64, key: u64) -> Layout {
+        Layout {
+            range: (0, PAGE),
+            placement,
+            heaps: Vec::new(),
+            places: HashMap::new(),
+            released: vec![key],
+        }
+    }
+
+    #[test]
+    fn reset_views_require_both_recording_grace_and_completed_submissions() {
+        let mut reset = ResetViews::default();
+        reset.add(&mut layout(1, 42), 2, 10);
+        assert!(reset.take(12, (50, 50)).is_none());
+        assert!(reset.take(13, (60, 59)).is_none());
+        assert_eq!(reset.take(14, (60, 60)), Some(HashSet::from([42])));
+        assert!(reset.take(15, (61, 61)).is_none());
+    }
+
+    #[test]
+    fn reset_views_ignore_current_ranges_and_wait_for_the_latest_reset() {
+        let mut reset = ResetViews::default();
+        let mut active = layout(2, 22);
+        reset.add(&mut active, 2, 10);
+        assert!(reset.keys.is_empty());
+        assert_eq!(active.released, [22]);
+        reset.add(&mut layout(1, 11), 2, 10);
+        reset.add(&mut active, 3, 12);
+        assert!(reset.take(14, (60, 60)).is_none());
+        assert_eq!(reset.take(15, (60, 60)), Some(HashSet::from([11, 22])));
+    }
 }
 
 #[cfg(test)]

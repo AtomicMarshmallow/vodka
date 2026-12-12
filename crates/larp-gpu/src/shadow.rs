@@ -2612,9 +2612,12 @@ impl Shadow {
         } else {
             None
         };
-        let (buffer, object_direct) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map)))),
-            None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None),
+        let (buffer, object_direct, slab) = match direct {
+            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
+            None => match crate::ownedslab::shadow_buffer(size, false) {
+                Some((buffer, placed)) => (buffer, None, Some(placed)),
+                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
+            },
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2624,6 +2627,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.uploaded = Some(object);
         shadow.object_direct = object_direct;
+        shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -5411,7 +5415,19 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
         // If placement fails, the caller still has a usable system shadow.
         on_card = Some(card_for(size, &mut spilled)?);
     }
-    let Some((buffer, data)) = host.shared_buffer(crate::hostmem::Pool::Copies, size) else {
+    let mut slab = None;
+    let placed = crate::ownedslab::shadow_buffer(size, true).and_then(|(buffer, place)| {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a fresh resource placed in the CPU-visible WRITE_BACK
+        // pool. A failed mapping drops the resource and its slab charge.
+        unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+        if data.is_null() {
+            return None;
+        }
+        slab = Some(place);
+        Some((buffer, data.cast::<u8>()))
+    });
+    let Some((buffer, data)) = placed.or_else(|| host.shared_buffer(crate::hostmem::Pool::Copies, size)) else {
         if on_card.is_some() {
             CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -5447,6 +5463,7 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
+    shadow.slab = slab;
     shadow.card = card;
     if spilled {
         shadow.place.spilled();

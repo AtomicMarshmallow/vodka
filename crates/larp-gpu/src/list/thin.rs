@@ -31,8 +31,8 @@
 //! title's thread told us just before the call (a table it filled,
 //! `crate::tablefill::noted`; a root view's size, `crate::rootsize`) is
 //! taken at the call. A rewrite of a global block's table, once a frame,
-//! first waits until what was handed over before it is translated
-//! ([`drain`]): the rewrite puts a null entry there for a moment.
+//! excludes draws taking snapshots of that table until the rewrite ends
+//! ([`drain`]). The rewrite puts a null entry there for a moment.
 //!
 //! A method not written down here still works: its function reaches the
 //! list through `with_state` / `host_list`, which wait until the stream so
@@ -974,13 +974,17 @@ pub(crate) fn table_writing(i: u32) {
         return;
     }
     HELD.with_borrow_mut(|held| {
-        held.extend(LOCKS[table][..lanes()].iter().map(|s| s.0.write().unwrap_or_else(|e| e.into_inner())));
+        let shards = &LOCKS[table][..lanes()];
+        // Grow before taking the first lane so allocation never stalls
+        // readers behind a partially acquired table.
+        held.reserve(shards.len());
+        held.extend(shards.iter().map(|s| s.0.write().unwrap_or_else(|e| e.into_inner())));
     });
     LOCKED.set(LOCKED.get() | 1 << table);
 }
 
-/// Around a draw's reading of persistent table `i` (`crate::draw`), with
-/// calls written down: not while it is rewritten.
+/// Protect a draw's snapshot of table `i` and its write count. Descriptor
+/// construction can proceed from those words after releasing this guard.
 pub(crate) fn reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>> {
     if !on() {
         return None;
@@ -1782,6 +1786,21 @@ mod table_lock_tests {
     /// No lock of table `i` is held for writing.
     fn free(i: usize) -> bool {
         LOCKS[i][..lanes()].iter().all(|s| s.0.try_read().is_ok())
+    }
+
+    #[test]
+    fn a_rewrite_covers_the_inline_lane_and_every_worker_until_drop() {
+        const TABLE: usize = 23;
+        let rewrite = Rewriting::begin();
+        table_writing(TABLE as u32);
+        table_writing(TABLE as u32);
+        assert_eq!(HELD.with_borrow(Vec::len), lanes());
+        for shard in &LOCKS[TABLE][..lanes()] {
+            assert!(matches!(shard.0.try_read(), Err(std::sync::TryLockError::WouldBlock)));
+        }
+        drop(rewrite);
+        assert!(free(TABLE));
+        assert!(HELD.with_borrow(Vec::is_empty));
     }
 
     #[test]
