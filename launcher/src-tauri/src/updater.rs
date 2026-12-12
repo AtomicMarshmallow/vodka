@@ -526,16 +526,6 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Match the shader filenames packaged by scripts/build-release.ps1.
-fn release_shader_name(name: &str) -> bool {
-    let mut parts = name.split('.');
-    let hash = parts.next().unwrap_or_default();
-    hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        && matches!(parts.next(), Some("compute" | "pixel" | "vertex" | "mesh"))
-        && matches!(parts.next(), Some("dxil" | "views" | "interface"))
-        && parts.next().is_none()
-}
-
 /// Extract validated payload entries from `archive_file` into `install_dir`.
 /// Returns any new `vodka-launcher.exe` bytes separately so the caller can perform
 /// self-replacement only after every non-launcher file (including `vodka.exe`) succeeds.
@@ -601,8 +591,10 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
     let mut new_shader_files = std::collections::HashSet::new();
     for (rel, bytes) in entries {
         if let Ok(inner) = rel.strip_prefix("shader-replace") {
-            if let Some(name) = inner.file_name() {
-                new_shader_files.insert(name.to_ascii_lowercase());
+            if let Some(name) = inner.file_name().map(|name| name.to_ascii_lowercase())
+                && name.to_str().is_some_and(crate::pcsetup::release_shader_name)
+            {
+                new_shader_files.insert(name);
             }
         }
         let dest = install_dir.join(&rel);
@@ -615,7 +607,7 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
                 let path = entry.path();
                 let name = entry.file_name().to_ascii_lowercase();
                 if path.is_file()
-                    && name.to_str().is_some_and(release_shader_name)
+                    && name.to_str().is_some_and(crate::pcsetup::release_shader_name)
                     && !new_shader_files.contains(&name)
                 {
                     let _ = fs::remove_file(&path);
