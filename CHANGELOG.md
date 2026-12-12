@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1 - Nightclub lighting and aiming stutter
+
+- Fixed bright blocks in nightclub fog by restoring the original lighting shader. Updates also ignore the affected file left by 0.6.0 ([#663](https://github.com/skuza-oss/vodka/issues/663), [#675](https://github.com/skuza-oss/vodka/issues/675)).
+- Reduced texture loading stalls that can cause frame drops when aiming or during gunfights ([#680](https://github.com/skuza-oss/vodka/issues/680)). Thanks to [iPixzl](https://github.com/iPixzl/larp/tree/ba78cbcbebeb9a236ac6ce1632a5e6ca3cdfb484) for the texture streaming work adapted for VODKA.
+- Keep your shader cache. Only pipelines that used the affected shader need to rebuild.
+
 ## 0.6.0 - Frame pacing, streaming and cutscene transitions
 
 ### Rendering and memory
