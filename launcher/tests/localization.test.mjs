@@ -118,9 +118,10 @@ test('PlayStation input uses one localized select and preserves effects while SD
       assert.ok(html.includes('<option value="' + value + '" selected>' + esc(label) + '</option>'), code)
       for (const key of effects) {
         const row = render(key)
-        const dimmed = value === 'sdl' && !['dsHaptics', 'dsSpeaker'].includes(key)
-        assert.equal(/<(?:select|input)\b[^>]* disabled>/.test(row), dimmed, code + ' ' + key)
-        assert.equal(/<button\b[^>]* disabled>/.test(row), dimmed, code + ' ' + key)
+        // Every DualSense option applies on SDL too (the PS5 behaviour), so
+        // none is greyed out in any mode.
+        assert.ok(!/<(?:select|input)\b[^>]* disabled>/.test(row), code + ' ' + key)
+        assert.ok(!/<button\b[^>]* disabled>/.test(row), code + ' ' + key)
       }
       if (value !== 'sdl') continue
       assert.ok(html.includes('SDL3.dll') && html.includes('USB'), code)

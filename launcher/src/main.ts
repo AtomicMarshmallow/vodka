@@ -407,9 +407,10 @@ function dlssFgStackState(): {
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
-  if (config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
-    return { disabled: true }
-  }
+  // The DualSense options stay adjustable with PlayStation input on SDL: a
+  // DualSense on SDL gets the PS5 behaviour (`dualsense::ps5_route`), which
+  // applies Adaptive Triggers, Trigger Strength and Light Bar as the HID
+  // reader does.
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
