@@ -142,6 +142,13 @@ impl TouchPackets {
         &self.frames[..self.len]
     }
 
+    /// One frame, from a source that gives one sample per read (SDL).
+    pub(super) fn one(frame: TouchFrame) -> Self {
+        let mut packets = Self::default();
+        packets.push(frame);
+        packets
+    }
+
     fn push(&mut self, frame: TouchFrame) {
         if self.len < self.frames.len() {
             self.frames[self.len] = frame;
