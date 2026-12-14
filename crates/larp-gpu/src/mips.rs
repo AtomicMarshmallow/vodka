@@ -237,7 +237,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -642,11 +642,25 @@ pub(crate) struct Mips {
     store: Store,
 }
 
-static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+static MIPS: RwLock<Option<Mips>> = RwLock::new(None);
+/// Lock-free mirror of `MIPS.store.kept_bytes` for frame-thread and worker checks.
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn sync_kept_bytes(m: &Mips) {
+    KEPT_BYTES.store(m.store.kept_bytes, Relaxed);
+}
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(Mips::default);
+    let r = f(m);
+    sync_kept_bytes(m);
+    r
+}
+
+fn with_mips_read<R>(f: impl FnOnce(Option<&Mips>) -> R) -> R {
+    let g = MIPS.read().unwrap_or_else(|e| e.into_inner());
+    f(g.as_ref())
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -687,6 +701,22 @@ pub(crate) fn take() -> Vec<Op> {
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
 fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
     record_in(&mut m.slots, handle)
+}
+
+fn record_ref(m: &Mips, handle: u64) -> Result<&Record, usize> {
+    let (index, generation) = parts(handle).ok_or(UNKNOWN)?;
+    let slot = m.slots.get(index as usize).ok_or(UNKNOWN)?;
+    if generation == 0 {
+        return Err(UNKNOWN);
+    }
+    if slot.generation != generation {
+        return Err(STALE);
+    }
+    slot.record.as_ref().ok_or(STALE)
+}
+
+fn mip_record_ref(m: &Mips, handle: u64) -> Result<&Record, usize> {
+    record_ref(m, handle).and_then(|r| if r.loaded.is_some() { Err(OTHER_KIND) } else { Ok(r) })
 }
 
 /// [`record`], in the handles' slots alone (beside the store).
@@ -897,9 +927,9 @@ pub fn set_levels(handle: u64, first: u32) {
 /// [`kept_check`], which reads it to compare). A handle not known reads, as
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
-    with_mips(|m| match mip_record(m, handle) {
-        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
-        Err(_) => true,
+    with_mips_read(|m| match m.map(|m| mip_record_ref(m, handle)) {
+        Some(Ok(r)) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
+        _ => true,
     })
 }
 
@@ -1019,7 +1049,7 @@ pub fn issued(handle: u64) {
 /// before it releases or drops: `tex_mip_release_ready_q`,
 /// `tex_mip_drop_ready_q` are true when this is false).
 pub fn reads_pending(handle: u64) -> bool {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => r.changes.iter().any(|c| c.open > 0),
         Err(kind) => {
             premise(kind, || format!("reads_pending({handle:#x})"));
@@ -1087,7 +1117,7 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
     let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     add(if via_device { VIEWS_DEVICE } else { VIEWS }, 1);
     let first = crate::resource::first_mip(desc);
-    with_mips(|m| match record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| record_ref(m, handle)) {
         Err(kind) => premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}")),
         Ok(r) => {
             if crate::resource::placed_desc_key(resource) != r.key {
@@ -1143,7 +1173,10 @@ pub fn destination(at: usize, len: usize) -> Destination {
         return Destination::Title;
     }
     let end = at.saturating_add(len);
-    let found = with_mips(|m| {
+    let found = with_mips_read(|m| {
+        let Some(m) = m else {
+            return Some(Destination::Title);
+        };
         let before = m.buffers.range(..=at).next_back().filter(|&(&a, b)| a + b.memory.len > at);
         let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
         match (before, after) {
@@ -1428,7 +1461,7 @@ fn texture_maker() -> Option<&'static Ahead<TextureJob>> {
             TextureJob::Confirm(job) => {
                 // The title can release a handle while this job is queued.
                 // Check again after allocation in case it races that release.
-                if with_mips(|m| record_in(&mut m.slots, job.handle).is_ok_and(|r| job.reserved(r))) {
+                if with_mips_read(|m| m.is_some_and(|m| record_ref(m, job.handle).is_ok_and(|r| job.reserved(r)))) {
                     confirm_allocations(Some(job));
                 }
             }
@@ -2135,7 +2168,7 @@ pub struct CpuImage {
 /// The plain image of level 0 kept for a handle handed out with
 /// [`Range::cpu_read`]; none while level 0 has not been detiled for it.
 pub fn cpu_image(handle: u64) -> Option<CpuImage> {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => r.cpu_image.clone(),
         Err(kind) => {
             premise(kind, || format!("cpu_image({handle:#x})"));
@@ -2362,10 +2395,9 @@ fn kept_cap() -> Option<u64> {
     })
 }
 
-/// The bytes of the kept textures (`crate::hostmem`'s line), under the
-/// handles' lock.
+/// The bytes of the kept textures (`crate::hostmem`'s line), read lock-free.
 pub(crate) fn kept_bytes() -> u64 {
-    with_mips(|m| m.store.kept_bytes)
+    KEPT_BYTES.load(Relaxed)
 }
 
 /// The store's look at the card's memory once per frame (`Host::mips_send`,
@@ -2387,11 +2419,11 @@ mod maintenance;
 /// cache (the contention described in MrHumanRebel's VODKA #947). A split
 /// submission can retry this frame. Store::release still enforces the cap
 /// on every insertion, and taking the required upload ops is independent.
-fn try_trim(mips: &Mutex<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
+fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
     if last.load(Relaxed) == frame {
         return false;
     }
-    let mut guard = match mips.try_lock() {
+    let mut guard = match mips.try_write() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return false,
@@ -2401,6 +2433,9 @@ fn try_trim(mips: &Mutex<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
     }
     if let Some(m) = guard.as_mut() {
         m.store.trim();
+        if std::ptr::eq(mips, &MIPS) {
+            sync_kept_bytes(m);
+        }
     }
     true
 }
@@ -2439,10 +2474,14 @@ fn try_trim(mips: &Mutex<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
 // same pressure policy. Both publish on submit. 0 disables compaction,
 // and always forces fragmentation checks even without pressure.
 
-/// The most bytes and textures moved at one look.
+/// The most bytes and textures moved at one look under VRAM pressure.
 const COMPACT_MOST_BYTES: u64 = 32 << 20;
 const COMPACT_MOST_TEXTURES: usize = 48;
-/// The most sparse heaps looked at, and what a heap holds at most to be one
+/// Smaller preventive work slices when VRAM is healthy (under target, level 0),
+/// keeping per-frame copy & descriptor-remake bursts off the frame-time tail.
+const COMPACT_CALM_BYTES: u64 = 8 << 20;
+const COMPACT_CALM_TEXTURES: usize = 12;
+/// Sparse heaps per allocator page, and what a heap holds at most to be one
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
@@ -2462,11 +2501,14 @@ enum CompactionMode {
 }
 
 fn compaction_mode(value: Option<&str>) -> CompactionMode {
-    match value {
+    match value.map(str::trim) {
         Some("0") => CompactionMode::Off,
-        Some(v) if v.trim().eq_ignore_ascii_case("worker") => CompactionMode::Worker,
-        Some(v) if v.trim().eq_ignore_ascii_case("always") => CompactionMode::Always,
-        _ => CompactionMode::UnderPressure,
+        Some(v) if v.eq_ignore_ascii_case("off") => CompactionMode::Off,
+        Some("1") => CompactionMode::UnderPressure,
+        Some(v) if v.eq_ignore_ascii_case("sync") => CompactionMode::UnderPressure,
+        Some(v) if v.eq_ignore_ascii_case("always") => CompactionMode::Always,
+        Some(v) if v.eq_ignore_ascii_case("worker") => CompactionMode::Worker,
+        _ => CompactionMode::Worker,
     }
 }
 
@@ -2501,9 +2543,39 @@ fn current_compaction_mode() -> CompactionMode {
     *MODE.get_or_init(|| compaction_mode(std::env::var("LARP_COMPACT_TEXTURES").ok().as_deref()))
 }
 
+// Same-thread supplements to texheap::sparse and texheap::relocate.
+// Read immediately after the respective synchronous call. The shim
+// returns owned values only, never pointers into its heap table.
+unsafe extern "C" {
+    fn larp_d3d12ma_sparse_stats(pooled: *mut u64, taken: *mut u64, page: *mut u64, revisions: *mut u64, count: u64) -> i32;
+    #[cfg(test)]
+    fn larp_d3d12ma_sparse_page(scan: u64, count: u64, cap: u64) -> u64;
+    fn larp_d3d12ma_last_refusal() -> u32;
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Pressure {
+    level: u32,
+    over_target: bool,
+    at_budget: bool,
+}
+
+struct SparseHeaps {
+    ids: Vec<u64>,
+    page: usize,
+    // Indexed by candidate rank. Changes whenever a piece in that
+    // candidate's pool is allocated, moved or actually returned.
+    revisions: [u64; COMPACT_HEAPS],
+    pressure: Pressure,
+}
+
+fn movable_pools(pooled: u64, taken: u64, block: u64, destination_free: u64, over: bool) -> bool {
+    destination_free != 0 && crate::texheap::compaction_wanted(pooled, taken, block, over)
+}
+
 /// Heap statistics take allocator locks. Check pressure first and sample
 /// fragmentation without holding up streaming workers on the handles lock.
-fn sparse_heaps() -> Option<Vec<u64>> {
+fn sparse_heaps() -> Option<SparseHeaps> {
     let always = match current_compaction_mode() {
         CompactionMode::Off => return None,
         CompactionMode::UnderPressure | CompactionMode::Worker => false,
@@ -2511,13 +2583,24 @@ fn sparse_heaps() -> Option<Vec<u64>> {
     };
     let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
     let card_over = compaction_pressure(figures, always)?;
-    let [_, pooled, all, taken_all] = crate::texheap::block_usage()?;
-    let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
-    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
+    let (ids, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
+    if ids.is_empty() || free == 0 {
         return None;
     }
-    let (sparse, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
-    (!sparse.is_empty() && free > 0).then_some(sparse)
+    let (mut pooled, mut taken, mut page) = (0, 0, 0);
+    let mut revisions = [0; COMPACT_HEAPS];
+    // SAFETY: sparse returns at most COMPACT_HEAPS ids. The shim checks
+    // its own capacity before copying one revision per returned id.
+    let ok = unsafe { larp_d3d12ma_sparse_stats(&mut pooled, &mut taken, &mut page, revisions.as_mut_ptr(), ids.len() as u64) };
+    if ok == 0 || !movable_pools(pooled, taken, crate::texheap::block(), free, card_over) {
+        return None;
+    }
+    let pressure = Pressure {
+        level: crate::cardmem::pressure_level(),
+        over_target: card_over,
+        at_budget: figures.is_some_and(|(f, _)| f.used >= f.budget),
+    };
+    Some(SparseHeaps { ids, page: page as usize, revisions, pressure })
 }
 
 /// Arkenoz's VODKA #1008 moves the scan earlier. Only crossing the actual
@@ -2708,9 +2791,11 @@ struct Unsent {
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
-// SAFETY: the mapping of a live upload buffer the card only reads; it is
-// read under the handles' lock.
+// SAFETY: the mapping of a live upload buffer the card only reads; bytes are
+// immutable after detile and only read while the handles' lock keeps `_buffer`
+// alive (drop requires the write lock in `sent()`).
 unsafe impl Send for Unsent {}
+unsafe impl Sync for Unsent {}
 
 thread_local! {
     /// The loaded textures handed out on this thread since its last place
@@ -2904,7 +2989,7 @@ fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile
 
 fn run_loaded_detile(handle: u64, job: LoadedDetile) {
     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if with_mips(|m| record(m, handle).is_ok()) {
+        if with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok())) {
             let (upload, readback) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.0);
             publish_loaded_detile(handle, &job.hosted, upload, readback);
         }
@@ -2956,7 +3041,7 @@ fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes
 
 /// Whether `handle` is a loaded handle that lives.
 pub fn is_loaded(handle: u64) -> bool {
-    with_mips(|m| record(m, handle).is_ok_and(|r| r.loaded.is_some()))
+    with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok_and(|r| r.loaded.is_some())))
 }
 
 /// Whether the texture's memory field names loaded handle `handle`: true
@@ -3474,7 +3559,12 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
     if notes.is_empty() {
         return Vec::new();
     }
-    let live: Vec<bool> = with_mips(|m| notes.iter().map(|&(h, ..)| record(m, h).is_ok_and(|r| r.loaded.is_some())).collect());
+    let live: Vec<bool> = with_mips_read(|m| {
+        notes
+            .iter()
+            .map(|&(h, ..)| m.is_some_and(|m| record_ref(m, h).is_ok_and(|r| r.loaded.is_some())))
+            .collect()
+    });
     let mut ranges = Vec::with_capacity(notes.len());
     for (&(_, at, len), live) in notes.iter().zip(live) {
         if !crate::pager::in_arena(at, len.max(1)) {
@@ -3696,7 +3786,9 @@ pub(crate) fn line(frames: f64) {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
         let mb = |i: usize| c[i] / 1e6;
         if c.iter().any(|&n| n > 0.0) {
-            let (live, buffers) = with_mips(|m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()));
+            let (live, buffers) = with_mips_read(|m| {
+                m.map_or((0, 0), |m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()))
+            });
             tracing::debug!(
                 "mip handles per frame: handed out {:.2} whole, {:.2} in place; level sets grown {:.2}, shrunk {:.2}; \
                  released {:.2}; reads into transient buffers {:.2}, {:.2} MB; detiled {:.2} MB (reads with no upload \
@@ -3759,7 +3851,9 @@ pub(crate) fn line(frames: f64) {
                 c[EARLY_PANICKED],
             );
         }
-        let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
+        let (kept, kept_bytes, stored) = with_mips_read(|m| {
+            m.map_or((0, 0, 0), |m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()))
+        });
         let found = [FROM_SHOWN, FROM_KEPT, NOT_FOUND, KEPT_ENTERED, DROPPED, CHECK_COMPARED, CHECK_UNCOMPARED];
         if kept > 0 || found.iter().any(|&i| c[i] > 0.0) {
             let card = crate::cardmem::figures().map_or("not reported".to_owned(), |f| {
@@ -3954,14 +4048,14 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{AtomicU64, CompactionMode, Mips, Mutex, Relaxed, compaction_mode, compaction_pressure, kept_limit, try_trim};
+    use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, try_trim};
     use crate::cardmem::{Figures, compaction_threshold_for};
 
     #[test]
     fn contended_trim_leaves_the_frame_available_for_a_split_submission() {
-        let mips = Mutex::new(Some(Mips::default()));
+        let mips = RwLock::new(Some(Mips::default()));
         let last = AtomicU64::new(10);
-        let worker = mips.lock().unwrap();
+        let worker = mips.write().unwrap();
         assert!(!try_trim(&mips, &last, 11));
         assert_eq!(last.load(Relaxed), 10);
         drop(worker);
@@ -3972,12 +4066,15 @@ mod kept_limit_tests {
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {
-        assert_eq!(compaction_mode(None), CompactionMode::UnderPressure);
-        for value in ["1", " SyNc ", "unknown"] {
+        assert_eq!(compaction_mode(None), CompactionMode::Worker);
+        for value in [" WoRkEr ", "unknown"] {
+            assert_eq!(compaction_mode(Some(value)), CompactionMode::Worker);
+        }
+        for value in ["1", " SyNc "] {
             assert_eq!(compaction_mode(Some(value)), CompactionMode::UnderPressure);
         }
-        assert_eq!(compaction_mode(Some(" WoRkEr ")), CompactionMode::Worker);
         assert_eq!(compaction_mode(Some("0")), CompactionMode::Off);
+        assert_eq!(compaction_mode(Some(" Off ")), CompactionMode::Off);
         assert_eq!(compaction_mode(Some(" Always ")), CompactionMode::Always);
         assert_eq!(compaction_pressure(None, false), None);
         assert_eq!(compaction_pressure(None, true), Some(false));
@@ -3987,6 +4084,17 @@ mod kept_limit_tests {
         assert_eq!(compaction_pressure(Some((f, threshold)), true), Some(false));
         let busy = Figures { used: 13 << 30, ..f };
         assert_eq!(compaction_pressure(Some((busy, threshold)), false), Some(false));
+    }
+
+    #[test]
+    fn compaction_needs_both_movable_slack_and_compatible_destinations() {
+        use super::movable_pools;
+        const B: u64 = 32 << 20;
+        assert!(!movable_pools(8 * B, 4 * B, B, 0, true));
+        assert!(!movable_pools(8 * B, 6 * B, B, B, true));
+        assert!(!movable_pools(40 * B, 37 * B, B, B, false));
+        assert!(movable_pools(40 * B, 37 * B, B, B, true));
+        assert!(movable_pools(8 * B, 4 * B, B, B, false));
     }
 
     #[test]
