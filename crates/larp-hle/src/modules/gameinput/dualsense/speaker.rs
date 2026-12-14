@@ -10,8 +10,11 @@
 //! frame the output stage hands the group's 256 samples, clamped to -1..1,
 //! to the pad's speaker port (`0x8388301`; the recording: mono, in the first
 //! 256 floats of the port's buffer, the phone's sounds, a call, the police
-//! radio). Where the pad has no speaker the routing puts selector 6 on
-//! selector 2's group, the television's (PS5 and Xbox alike, `0x144de67b0`).
+//! radio). That send is the voice's only one: the case sets the send count
+//! to 1 (`0x1c5ebcc`) and adds no television send, and `Pad` is sent to no
+//! other group, so these sounds play on the pad alone. Where the pad has no
+//! speaker the routing puts selector 6 on selector 2's group, the
+//! television's (PS5 and Xbox alike, `0x144de67b0`).
 //!
 //! The Xbox build makes no `Pad` group, and its routing always takes that
 //! fallback; its selector-6 case keeps only the haptics. Here, while a
@@ -29,15 +32,11 @@
 //!   played on the speaker: the pad's 4-channel USB audio, channel 2, with
 //!   the pad's output path set to its speaker (`set_report`).
 //!
-//! The same voice also goes to the television as it goes there without
-//! the speaker: the routing's send for its group (`0x144de7060`: the group
-//! selector 2 looks up, the voice's gain, its pan from the routing's frame,
-//! its sends), so the phone, calls and the police radio are heard from the
-//! pad and the television at once. The television's send is never left
-//! out: with the speaker off, not playing or not there, selector 6 goes to
-//! the television alone, as on a PS5 whose pad has no speaker.
-//! `LARP_DS_SPEAKER=0` turns off only the pad's speaker; the sounds stay on
-//! the television.
+//! As on the PS5, the phone, calls and the police radio are then heard
+//! from the pad alone. With the speaker off, not playing or not there,
+//! selector 6 goes to the television, as on a PS5 whose pad has no
+//! speaker. `LARP_DS_SPEAKER=0` turns off only the pad's speaker; the
+//! sounds then play on the television.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -75,12 +74,6 @@ const SELECTOR_6_CASE: usize = 0x4de_6fbc;
 const SEND: usize = 0x4de_7800;
 const SEND_ENTRY: [u8; 8] = [0x48, 0x83, 0xec, 0x48, 0x83, 0xf9, 0xff, 0x74];
 
-/// The routing's send to a group with the voice's pan: group (ecx), gain
-/// (xmm1), the pan (r8: four vectors in the routing's frame at +0x50), the
-/// voice's sends (r9); its first bytes.
-const PAN_SEND: usize = 0x4de_7060;
-const PAN_SEND_ENTRY: [u8; 8] = [0x83, 0xf9, 0xff, 0x74, 0x3d, 0xc4, 0xe2, 0x79];
-
 /// The most samples kept waiting (50 ms).
 const BACKLOG: usize = 2400;
 
@@ -105,11 +98,6 @@ static EVER: AtomicBool = AtomicBool::new(false);
 /// The selector's group lookup in the image, for [`stub`].
 static LOOKUP_AT: AtomicUsize = AtomicUsize::new(0);
 static SEND_AT: AtomicUsize = AtomicUsize::new(0);
-static PAN_SEND_AT: AtomicUsize = AtomicUsize::new(0);
-/// The television's group for the voice being routed to `Pad` (-1: none),
-/// set by [`group_for`] just before [`selector_6`] reads
-/// it in the same routing call.
-static TV_GROUP: AtomicI32 = AtomicI32::new(-1);
 static CASE_AT: AtomicUsize = AtomicUsize::new(0);
 /// The group's samples from the mixer to the player.
 static RING: Mutex<VecDeque<f32>> = Mutex::new(VecDeque::new());
@@ -131,13 +119,12 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         return Err("off (LARP_DS_SPEAKER=0); selector 6 stays on the television".into());
     }
     // All or none: every site is compared before any is written.
-    let sites: [(usize, &[u8]); 6] = [
+    let sites: [(usize, &[u8]); 5] = [
         (MAKERS_CALL, &MAKERS_CALL_BYTES),
         (FALLBACK, &FALLBACK_BYTES),
         (LOOKUP_CALL, &LOOKUP_CALL_BYTES),
         (SELECTOR_6, &SELECTOR_6_BYTES),
         (SEND, &SEND_ENTRY),
-        (PAN_SEND, &PAN_SEND_ENTRY),
     ];
     for (rva, bytes) in sites {
         // SAFETY: the caller's; mapped code.
@@ -148,7 +135,6 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     BASE.store(base, Ordering::Release);
     LOOKUP_AT.store(base + LOOKUP, Ordering::Release);
     SEND_AT.store(base + SEND, Ordering::Release);
-    PAN_SEND_AT.store(base + PAN_SEND, Ordering::Release);
     CASE_AT.store(base + SELECTOR_6_CASE, Ordering::Release);
     lock(&RING).reserve(BACKLOG);
     // SAFETY: the caller's; each site was compared above.
@@ -227,9 +213,6 @@ extern "system" fn group_for(engine: usize, selector: u32, flag: u8) -> i32 {
         unsafe { std::mem::transmute(LOOKUP_AT.load(Ordering::Relaxed)) };
     let id = GROUP_ID.load(Ordering::Relaxed);
     if selector == 6 && id >= 0 && ROUTED.load(Ordering::Relaxed) != 0 {
-        // The television's group as the voice would have it without the
-        // speaker (selector 2, the fallback's), for its second send.
-        TV_GROUP.store(original(engine, 2, flag), Ordering::Relaxed);
         return id;
     }
     original(engine, selector, flag)
@@ -237,13 +220,12 @@ extern "system" fn group_for(engine: usize, selector: u32, flag: u8) -> i32 {
 
 /// The routing's selector-6 case, entered from its `je`: when the voice's
 /// group (r15d) is `Pad`, the PS5's send, `0x144de7800(Pad, 2 x gain
-/// (xmm6), the voice's sends (rdi), channel 0)`, and the television's, the
-/// routing's own send for selector 2's group, `0x144de7060(TV, gain (xmm6),
-/// the voice's pan (the routing's frame +0x50), the voice's sends (rdi))`,
-/// as the voice gets without the speaker; then the case as it was (the
-/// haptics of a flagged sound). The sends use only registers the case sets
-/// before it reads them (callee-saved: r14, r15, rbx, rdi, xmm6); the stack
-/// stays 16-aligned for the calls.
+/// (xmm6), the voice's sends (rdi), channel 0)`, the voice's only send, as
+/// on the PS5 (the `je` skips the routing's own send; the title's send adds
+/// one to the list, still empty here); then the case as it was (the
+/// haptics of a flagged sound). The send uses only registers the case sets
+/// before it reads them (callee-saved: r15, rdi, xmm6); the stack stays
+/// 16-aligned for the call.
 #[unsafe(naked)]
 extern "system" fn selector_6() {
     core::arch::naked_asm!(
@@ -255,21 +237,11 @@ extern "system" fn selector_6() {
         "mov r8, rdi",
         "xor r9d, r9d",
         "call qword ptr [rip + {send}]",
-        "mov ecx, dword ptr [rip + {tv}]",
-        "cmp ecx, -1",
-        "je 3f",
-        "vmovaps xmm1, xmm6",
-        "lea r8, [rsp + 0x70]",
-        "mov r9, rdi",
-        "call qword ptr [rip + {pan_send}]",
-        "3:",
         "add rsp, 0x20",
         "2:",
         "jmp qword ptr [rip + {case}]",
         id = sym GROUP_ID,
         send = sym SEND_AT,
-        tv = sym TV_GROUP,
-        pan_send = sym PAN_SEND_AT,
         case = sym CASE_AT,
     )
 }
@@ -288,7 +260,7 @@ pub(super) fn route(on: bool) {
     if ROUTED.swap(u32::from(on), Ordering::AcqRel) != u32::from(on) {
         if on {
             EVER.store(true, Ordering::Relaxed);
-            tracing::info!("DualSense: speaker: selector 6 (phone, calls, radio) on the pad's speaker and the television, as on the PS5");
+            tracing::info!("DualSense: speaker: selector 6 (phone, calls, radio) on the pad's speaker alone, as on the PS5");
         } else {
             lock(&RING).clear();
         }
@@ -437,8 +409,8 @@ mod tests {
 
     #[test]
     fn the_sites_line_up() {
-        // The pan send starts `cmp ecx, -1; je` (no group, no send).
-        assert_eq!(PAN_SEND_ENTRY[..4], [0x83, 0xf9, 0xff, 0x74]);
+        // The send starts `sub rsp, 0x48; cmp ecx, -1; je` (no group, no send).
+        assert_eq!(SEND_ENTRY[4..], [0x83, 0xf9, 0xff, 0x74]);
         // The calls' displacements name the functions they call.
         let target = |site: usize, bytes: &[u8]| {
             (site + 5).wrapping_add_signed(i32::from_le_bytes(bytes[1..5].try_into().unwrap()) as isize)

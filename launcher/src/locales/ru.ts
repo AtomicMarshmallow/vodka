@@ -608,7 +608,7 @@ export default {
   "DualSense Controller": "Геймпад DualSense",
   "DualSense Haptics (USB)": "Тактильная отдача DualSense (USB)",
   "Controller Speaker": "Динамик геймпада",
-  "Phone calls and the police radio also play on the controller (USB).": "Телефонные звонки и полицейская рация звучат и из геймпада (USB).",
+  "Phone calls and the police radio play on the controller instead of your TV or speakers (USB).": "Телефонные звонки и полицейская рация звучат из геймпада вместо телевизора или колонок (USB).",
   "Duplicate name": "Повтор имени файла",
   "Dynamic (game)": "По игре",
   "Dynamic Weather Fix (Experimental)": "Исправление динамической погоды (экспериментально)",

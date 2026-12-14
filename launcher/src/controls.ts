@@ -162,7 +162,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dsSpeaker',
     label: 'Controller Speaker',
-    description: 'Phone calls and the police radio also play on the controller (USB).',
+    description: 'Phone calls and the police radio play on the controller instead of your TV or speakers (USB).',
     control: 'toggle',
   },
   {
