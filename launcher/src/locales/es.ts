@@ -588,7 +588,7 @@ export default {
   "DualSense Controller": "Mando DualSense",
   "DualSense Haptics (USB)": "Respuesta háptica del DualSense (USB)",
   "Controller Speaker": "Altavoz del mando",
-  "Phone calls and the police radio play on the controller instead of your TV or speakers (USB).": "Las llamadas y la radio de la policía suenan en el mando en lugar de la tele o los altavoces (USB).",
+  "Phone sounds (ringtones, dialing, message alerts) and the police radio play on the controller instead of your default sound output (USB).": "Los sonidos del teléfono (tonos de llamada, marcación, avisos de mensajes) y la radio de la policía suenan en el mando en lugar de la salida de audio predeterminada (USB).",
   "Dynamic (game)": "Dinámico (juego)",
   "Dynamic Weather Fix (Experimental)": "Corrección del clima dinámico (experimental)",
   "Dynamic changes color with the game.": "El modo dinámico cambia de color según lo que ocurra en el juego.",

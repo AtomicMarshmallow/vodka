@@ -588,7 +588,7 @@ export default {
   "DualSense Controller": "Kontroler DualSense",
   "DualSense Haptics (USB)": "Efekty dotykowe DualSense (USB)",
   "Controller Speaker": "Głośnik kontrolera",
-  "Phone calls and the police radio play on the controller instead of your TV or speakers (USB).": "Rozmowy telefoniczne i radio policyjne słychać z kontrolera zamiast z telewizora lub głośników (USB).",
+  "Phone sounds (ringtones, dialing, message alerts) and the police radio play on the controller instead of your default sound output (USB).": "Dźwięki telefonu (dzwonki, wybieranie numeru, powiadomienia o wiadomościach) i radio policyjne słychać z kontrolera zamiast z domyślnego wyjścia dźwięku (USB).",
   "Dynamic (game)": "Dynamiczny (gra)",
   "Dynamic Weather Fix (Experimental)": "Poprawka dynamicznej pogody (eksperymentalna)",
   "Dynamic changes color with the game.": "W trybie dynamicznym kolor zmienia się wraz z wydarzeniami w grze.",

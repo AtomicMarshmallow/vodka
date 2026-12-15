@@ -444,7 +444,7 @@ pub(super) fn build(
     if !launch.ds_haptics {
         child.env("LARP_DS_HAPTICS", "0");
     }
-    // The pad's speaker (phone, calls, police radio), which then plays them
+    // The pad's speaker (phone sounds, police radio), which then plays them
     // alone, as the PS5 does: off leaves them on the TV, as on a PS5 whose
     // pad has no speaker.
     if !launch.ds_speaker {

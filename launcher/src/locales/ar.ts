@@ -562,7 +562,7 @@ export default {
   "DualSense Controller": "وحدة تحكم DualSense",
   "DualSense Haptics (USB)": "التأثيرات اللمسية في DualSense ‏(USB)",
   "Controller Speaker": "مكبّر صوت وحدة التحكم",
-  "Phone calls and the police radio play on the controller instead of your TV or speakers (USB).": "تُسمَع المكالمات الهاتفية ولاسلكي الشرطة من وحدة التحكم بدلًا من التلفاز أو مكبّرات الصوت (عبر USB).",
+  "Phone sounds (ringtones, dialing, message alerts) and the police radio play on the controller instead of your default sound output (USB).": "تُسمَع أصوات الهاتف (نغمات الرنين وطلب الأرقام وتنبيهات الرسائل) ولاسلكي الشرطة من وحدة التحكم بدلًا من مخرج الصوت الافتراضي (عبر USB).",
   "Duplicate name": "اسم مكرّر",
   "Dynamic (game)": "ديناميكي (حسب اللعبة)",
   "Dynamic Weather Fix (Experimental)": "إصلاح الطقس الديناميكي (تجريبي)",

@@ -596,7 +596,7 @@ export default {
   "DualSense Controller": "DualSense 컨트롤러",
   "DualSense Haptics (USB)": "DualSense 햅틱 피드백 (USB)",
   "Controller Speaker": "컨트롤러 스피커",
-  "Phone calls and the police radio play on the controller instead of your TV or speakers (USB).": "전화 통화와 경찰 무전이 TV나 스피커 대신 컨트롤러에서 재생됩니다(USB).",
+  "Phone sounds (ringtones, dialing, message alerts) and the police radio play on the controller instead of your default sound output (USB).": "전화 소리(벨소리, 발신음, 메시지 알림)와 경찰 무전이 기본 사운드 출력 대신 컨트롤러에서 재생됩니다(USB).",
   "Duplicate name": "파일 이름 중복",
   "Dynamic (game)": "동적 (게임 연동)",
   "Dynamic Weather Fix (Experimental)": "동적 날씨 수정 (실험적)",

@@ -24,7 +24,7 @@
 //!   to the pad (`haptics`), with the car's engine haptics set from the
 //!   PS5 build's settings objects (`vehicle`);
 //! - the speaker: the PS5 build's `Pad` mix group, which the sounds made for
-//!   the pad's speaker (the phone, calls, the police radio) go to, on the
+//!   the pad's speaker (the phone's sounds, the police radio) go to, on the
 //!   pad's speaker over the same USB audio (`speaker`).
 //!
 //! `LARP_DS_LOG=1` logs four times a second what went to the pad and how the

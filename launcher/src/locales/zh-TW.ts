@@ -601,7 +601,7 @@ export default {
   "DualSense Controller": "DualSense 手把",
   "DualSense Haptics (USB)": "DualSense 觸覺回饋（USB）",
   "Controller Speaker": "手把揚聲器",
-  "Phone calls and the police radio play on the controller instead of your TV or speakers (USB).": "電話通話和警用無線電改由手把播放，不再從電視或喇叭播放（USB）。",
+  "Phone sounds (ringtones, dialing, message alerts) and the police radio play on the controller instead of your default sound output (USB).": "手機音效（鈴聲、撥號音、訊息提示音）和警用無線電改由手把播放，不再從預設音訊輸出播放（USB）。",
   "Duplicate name": "檔名重複",
   "Dynamic (game)": "動態（跟隨遊戲）",
   "Dynamic Weather Fix (Experimental)": "動態天氣修復（實驗性）",

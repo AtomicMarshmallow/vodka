@@ -562,7 +562,7 @@ export default {
   "DualSense Controller": "DualSense kontrolcü",
   "DualSense Haptics (USB)": "DualSense dokunsal geri bildirim (USB)",
   "Controller Speaker": "Kontrolcü hoparlörü",
-  "Phone calls and the police radio play on the controller instead of your TV or speakers (USB).": "Telefon görüşmeleri ve polis telsizi TV veya hoparlörler yerine kontrolcüden duyulur (USB).",
+  "Phone sounds (ringtones, dialing, message alerts) and the police radio play on the controller instead of your default sound output (USB).": "Telefon sesleri (zil sesleri, numara çevirme, mesaj bildirimleri) ve polis telsizi varsayılan ses çıkışı yerine kontrolcüden duyulur (USB).",
   "Duplicate name": "Aynı dosya adı",
   "Dynamic (game)": "Dinamik (oyun)",
   "Dynamic Weather Fix (Experimental)": "Dinamik hava durumu düzeltmesi (deneysel)",

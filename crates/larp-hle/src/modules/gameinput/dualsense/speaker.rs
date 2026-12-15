@@ -48,11 +48,13 @@
 //!   played on the speaker: the pad's 4-channel USB audio, channel 2, with
 //!   the pad's output path set to its speaker (`set_report`).
 //!
-//! As on the PS5, the phone, calls and the police radio are then heard
-//! from the pad alone. With the speaker off, not playing or not there,
-//! selector 6 goes to the television, as on a PS5 whose pad has no
-//! speaker. `LARP_DS_SPEAKER=0` turns off only the pad's speaker; the
-//! sounds then play on the television.
+//! As on the PS5, the phone's sounds (ringtones, dialing, message alerts)
+//! and the police radio are then heard from the pad alone. The voices in
+//! a call aren't on selector 6 and stay on the television. With the
+//! speaker off, not playing or not there, selector 6 goes to the
+//! television, as on a PS5 whose pad has no speaker. `LARP_DS_SPEAKER=0`
+//! turns off only the pad's speaker; the sounds then play on the
+//! television.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -311,7 +313,7 @@ pub(super) fn route(on: bool) {
     if ROUTED.swap(u32::from(on), Ordering::AcqRel) != u32::from(on) {
         if on {
             EVER.store(true, Ordering::Relaxed);
-            tracing::info!("DualSense: speaker: selector 6 (phone, calls, radio) on the pad's speaker alone, as on the PS5");
+            tracing::info!("DualSense: speaker: selector 6 (phone sounds, police radio) on the pad's speaker alone, as on the PS5");
         } else {
             lock(&RING).clear();
         }
