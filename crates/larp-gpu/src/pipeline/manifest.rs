@@ -169,9 +169,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DS_LIGHTBAR",
     "LARP_DS_TOUCHPAD",
     "LARP_DS_SDL",
-    // The DualSense module on SDL: its speaker, speed limiter, log and
-    // recording reach the pad and the title's audio, never a pipeline.
+    // The DualSense module on SDL: its speaker (and the police scanner on
+    // it), speed limiter, log and recording reach the pad and the title's
+    // audio, never a pipeline.
     "LARP_DS_SPEAKER",
+    "LARP_DS_POLICE_RADIO",
     "LARP_DS_SPEED_LIMITER",
     "LARP_DS_LOG",
     "LARP_DS_RECORD",
@@ -886,7 +888,7 @@ mod tests {
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
             "LARP_SUBRENDER_WORKERS", "LARP_ADAPTIVE_MIP_LIMITS",
-            "LARP_DS_SPEAKER", "LARP_DS_SPEED_LIMITER", "LARP_DS_LOG", "LARP_DS_RECORD",
+            "LARP_DS_SPEAKER", "LARP_DS_POLICE_RADIO", "LARP_DS_SPEED_LIMITER", "LARP_DS_LOG", "LARP_DS_RECORD",
             "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_RECORD_PRIORITY", "LARP_TEXTURE_AT_CACHE",
             "LARP_TITLE_PRIORITY_MAX", "LARP_AUDIO_LOGICAL_CAP", "LARP_AUDIO_TIMING",
             "LARP_MIXER_CADENCE", "LARP_PIPELINE_RECOVERY",

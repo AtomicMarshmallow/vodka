@@ -16,6 +16,16 @@
 //! speaker the routing puts selector 6 on selector 2's group, the
 //! television's (PS5 and Xbox alike, `0x144de67b0`).
 //!
+//! The police scanner's frontend sound is one of them on the PS5. Its
+//! emitter's update (PS5 `0x190a40`) keeps a flag at emitter+0x40: whether
+//! the pad has a speaker (a call on the audio object at `0xe7bb860`) and the
+//! game's option for it is on, as it is by default (`0xa5f2374`, set from
+//! the settings at `0x2bae80b`). With the flag set it starts the sound with
+//! selector 6 (`0x191893`, `0x1919e8`: the start parameters' selector byte,
+//! +0x394), after the same group store as the Xbox build. The Xbox build has
+//! no such branch and starts it with its default selector, on the
+//! television.
+//!
 //! The Xbox build makes no `Pad` group, and its routing always takes that
 //! fallback; its selector-6 case keeps only the haptics. Here, while a
 //! DualSense is open and its USB audio is playing:
@@ -28,6 +38,12 @@
 //! - the selector-6 case (`0x144de6bc0`) makes the PS5's send with the
 //!   title's own send (`0x144de7800`: group, gain, the voice's sends, the
 //!   channel) before the haptics;
+//! - the police scanner's sound starts with selector 6 (`0x140b9a3bd`), as
+//!   on the PS5 with its option on; `LARP_DS_POLICE_RADIO=0` stands for that
+//!   option turned off and leaves the scanner on the television. A scanner
+//!   sound already playing when the speaker starts keeps its selector until
+//!   it is made again (the PS5 also remakes it when its option changes; the
+//!   speaker starts before play does);
 //! - the group's frame is taken at the mixer's output step (`haptics`) and
 //!   played on the speaker: the pad's 4-channel USB audio, channel 2, with
 //!   the pad's output path set to its speaker (`set_report`).
@@ -69,6 +85,12 @@ const LOOKUP_CALL_BYTES: [u8; 5] = [0xe8, 0x98, 0x07, 0x00, 0x00];
 const SELECTOR_6: usize = 0x4de_6bc0;
 const SELECTOR_6_BYTES: [u8; 6] = [0x0f, 0x84, 0xf6, 0x03, 0x00, 0x00];
 const SELECTOR_6_CASE: usize = 0x4de_6fbc;
+/// The police scanner's frontend sound: the store of its group in the
+/// start parameters (r12), `mov word [r12+0x382], ax`, and the PS5's store of
+/// its selector there, `mov byte [r12+0x394], 6`.
+const SCANNER: usize = 0xb9_a3bd;
+const SCANNER_BYTES: [u8; 9] = [0x66, 0x41, 0x89, 0x84, 0x24, 0x82, 0x03, 0x00, 0x00];
+const SCANNER_SELECTOR_6: [u8; 9] = [0x41, 0xc6, 0x84, 0x24, 0x94, 0x03, 0x00, 0x00, 0x06];
 /// The title's single-channel send: group (ecx), gain (xmm1), the voice's
 /// sends (r8), the channel (r9d); its first bytes.
 const SEND: usize = 0x4de_7800;
@@ -107,6 +129,13 @@ fn enabled() -> bool {
     std::env::var("LARP_DS_SPEAKER").map_or(true, |v| v.trim() != "0")
 }
 
+/// `LARP_DS_POLICE_RADIO`, the PS5's option for the police scanner on the
+/// pad's speaker: on unless `0`, `off`, `false` or `no`.
+fn police_radio(raw: &str) -> bool {
+    let v = raw.trim();
+    !["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
+}
+
 
 
 /// Places the hooks.
@@ -119,12 +148,13 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         return Err("off (LARP_DS_SPEAKER=0); selector 6 stays on the television".into());
     }
     // All or none: every site is compared before any is written.
-    let sites: [(usize, &[u8]); 5] = [
+    let sites: [(usize, &[u8]); 6] = [
         (MAKERS_CALL, &MAKERS_CALL_BYTES),
         (FALLBACK, &FALLBACK_BYTES),
         (LOOKUP_CALL, &LOOKUP_CALL_BYTES),
         (SELECTOR_6, &SELECTOR_6_BYTES),
         (SEND, &SEND_ENTRY),
+        (SCANNER, &SCANNER_BYTES),
     ];
     for (rva, bytes) in sites {
         // SAFETY: the caller's; mapped code.
@@ -147,6 +177,12 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
             .map_err(|e| format!("the group lookup: {e}"))?;
         larp_loader::jump_site(base + SELECTOR_6, &SELECTOR_6_BYTES, selector_6 as *const () as usize)
             .map_err(|e| format!("the selector-6 case: {e}"))?;
+        if police_radio(&std::env::var("LARP_DS_POLICE_RADIO").unwrap_or_default()) {
+            larp_loader::call_stub(base + SCANNER, &SCANNER_BYTES, &scanner_stub())
+                .map_err(|e| format!("the police scanner's start: {e}"))?;
+        } else {
+            tracing::info!("DualSense: speaker: the police scanner stays on the television (LARP_DS_POLICE_RADIO off)");
+        }
     }
     INSTALLED.store(true, Ordering::Release);
     Ok(())
@@ -162,6 +198,21 @@ fn fallback_stub() -> Vec<u8> {
     code.extend_from_slice(&[0xbf, 0x02, 0x00, 0x00, 0x00]); // mov edi, 2
     code.extend_from_slice(&[0x74, 0x05]); // je +5
     code.extend_from_slice(&[0xbf, 0x06, 0x00, 0x00, 0x00]); // mov edi, 6
+    code.extend_from_slice(&[0x9d, 0x58, 0xc3]); // popfq; pop rax; ret
+    code
+}
+
+/// In place of the scanner's group store: the store, then selector 6 in the
+/// start parameters while selector 6 goes to `Pad`, as the PS5 starts the
+/// sound (`0x1919e8`); every other register and the flags as they were.
+fn scanner_stub() -> Vec<u8> {
+    let mut code = SCANNER_BYTES.to_vec(); // mov word [r12+0x382], ax
+    code.extend_from_slice(&[0x50, 0x9c]); // push rax; pushfq
+    code.extend_from_slice(&[0x48, 0xb8]); // mov rax, &ROUTED
+    code.extend_from_slice(&(&ROUTED as *const AtomicU32 as u64).to_le_bytes());
+    code.extend_from_slice(&[0x83, 0x38, 0x00]); // cmp dword [rax], 0
+    code.extend_from_slice(&[0x74, SCANNER_SELECTOR_6.len() as u8]); // je over the store
+    code.extend_from_slice(&SCANNER_SELECTOR_6); // mov byte [r12+0x394], 6
     code.extend_from_slice(&[0x9d, 0x58, 0xc3]); // popfq; pop rax; ret
     code
 }
@@ -440,6 +491,34 @@ mod tests {
         let je = code.iter().position(|&b| b == 0x74).unwrap();
         assert_eq!(code[je + 1], 5);
         assert_eq!(code[je + 2..je + 7], [0xbf, 0x06, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_scanner_stub_keeps_the_store_and_adds_selector_6() {
+        let code = scanner_stub();
+        assert!(code.len() <= 48);
+        // The title's store first, as it was: the group at +0x382.
+        assert_eq!(code[..9], SCANNER_BYTES);
+        assert_eq!(SCANNER_BYTES[5..7], [0x82, 0x03]);
+        // `je` (after the store, push rax/pushfq, mov rax, imm64 and the
+        // cmp) skips exactly the selector's store: 6 at +0x394.
+        let je = SCANNER_BYTES.len() + 2 + 10 + 3;
+        assert_eq!(code[je], 0x74);
+        assert_eq!(code[je + 1] as usize, SCANNER_SELECTOR_6.len());
+        assert_eq!(code[je + 2..je + 2 + 9], SCANNER_SELECTOR_6);
+        assert_eq!(SCANNER_SELECTOR_6[4..8], [0x94, 0x03, 0x00, 0x00]);
+        assert_eq!(SCANNER_SELECTOR_6[8], 6);
+        assert_eq!(code[code.len() - 3..], [0x9d, 0x58, 0xc3]);
+    }
+
+    #[test]
+    fn the_police_radio_option_reads_as_the_ps5s() {
+        for on in ["", "1", "on", " yes ", "true"] {
+            assert!(police_radio(on), "{on:?}");
+        }
+        for off in ["0", "off", "OFF", " false", "No"] {
+            assert!(!police_radio(off), "{off:?}");
+        }
     }
 
     #[test]
